@@ -10,6 +10,7 @@ STUB_ASM = src/stub/stub.asm
 STUB_OBJ = src/stub/stub.o
 STUB_LINKED = src/stub/stub_linked
 STUB_BIN = src/stub/stub.bin
+PACKER = woody_woodpacker
 
 # The linked ELF only resolves internal relocations. It is not a runnable test
 # binary because the final stub needs its placeholders patched by the packer.
@@ -22,13 +23,19 @@ $(STUB_LINKED): $(STUB_OBJ)
 $(STUB_BIN): $(STUB_LINKED)
 	$(OBJCOPY) -O binary -j .text $< $@
 
-all: $(STUB_BIN)
+$(PACKER): src/insertion/inserter.c src/insertion/stub_insertion.h
+	$(CC) $(CFLAGS) src/insertion/inserter.c -o $@
+
+all: $(STUB_BIN) $(PACKER)
 
 test-stub:
 	CC="$(CC)" NASM="$(NASM)" python3 tests/test_stub_decryption.py
 
 test-stub-entry:
 	python3 tests/test_stub_entry.py
+
+test-inserter: $(PACKER)
+	CC="$(CC)" python3 tests/test_inserter.py
 
 clean:
 	rm -f $(STUB_OBJ) $(STUB_LINKED)
@@ -38,4 +45,4 @@ fclean: clean
 
 re: fclean all
 
-.PHONY: all clean fclean re test-stub test-stub-entry
+.PHONY: all clean fclean re test-stub test-stub-entry test-inserter

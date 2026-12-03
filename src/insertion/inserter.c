@@ -213,7 +213,7 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 	elf64 = elf.arr;
 	hdr = (Elf64_Ehdr*)elf64;
 
-	long max_vaddr_end = 0;
+	size_t max_vaddr_end = 0;
 	for (size_t i = 0; i < hdr->e_phnum; i++)
 	{
 		// Get max virtual address
@@ -228,8 +228,6 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 	hdr->e_phoff = phoff;
 	hdr->e_phnum = n_phdrs;
 	hdr->e_entry = new_vaddr + table_size + stub_entry_offset;
-
-	size_t aligned_to_append_size = to_append_len + (alignment - (to_append_len % alignment)) % alignment;
 
 	Elf64_Phdr new_phdr;
 	new_phdr.p_align = alignment;
@@ -248,8 +246,6 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 	// Update program headers
 	for (size_t i = 0; i < hdr->e_phnum; i++)
 	{
-		char *section_ptr = (char*)elf.arr + phdr_table[i].p_offset;
-
 		switch (phdr_table[i].p_type)
 		{
 		case PT_PHDR:
@@ -324,20 +320,10 @@ int main(int argc, char **argv)
 	char *outfile = 0;
 	if (argc < 3)
 	{
-		char extension[] = ".hacked";
-
-		size_t old_size = ft_strlen(argv[1]);
-		size_t extension_size = ft_strlen(extension);
-		size_t new_size = old_size + extension_size + 1;
-
-		outfile = ft_realloc(argv[1], old_size, new_size, 0);
-
-		for (size_t i = 0; outfile && i < extension_size; i++) outfile[old_size + i] = extension[i];
-
-
-		//for (size_t i = old_size; outfile && i < new_size; i++) outfile[i] = extension[i - old_size];
+		char default_outfile[] = "woody";
+		outfile = ft_realloc(default_outfile, sizeof(default_outfile), sizeof(default_outfile), 0);
 	}
-	else outfile = ft_realloc(argv[3], ft_strlen(argv[3]) + 1, ft_strlen(argv[3]) + 1, 0);
+	else outfile = ft_realloc(argv[2], ft_strlen(argv[2]) + 1, ft_strlen(argv[2]) + 1, 0);
 	if (!outfile) {printf("Memory error while creating out file path\n"); free(elf.arr); return 0;}
 
 	// Open file with correct permissions
@@ -345,7 +331,8 @@ int main(int argc, char **argv)
 	if (outfd < 0) {printf("Error opening \"%s\"\n", outfile); free(outfile); free(elf.arr); return 0;}
 
 	printf("Writing to \"%s\"\n", outfile);
-	if (write(outfd, elf.arr, elf.len) < elf.len) {printf("Error writing to file.\n");}
+	ssize_t written = write(outfd, elf.arr, elf.len);
+	if (written < 0 || (size_t)written < elf.len) {printf("Error writing to file.\n");}
 
 	close(outfd);
 	free(outfile);

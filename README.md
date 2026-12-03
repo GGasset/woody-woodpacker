@@ -5,6 +5,21 @@ El [contrato inicial de integración](docs/contrato_integracion.md) recoge las
 decisiones y restricciones previstas para conectar cifrado, stub e inserter;
 la integración completa todavía está pendiente.
 
+## Prototipo de inserción
+
+`make` también compila `woody_woodpacker`. El prototipo acepta un ELF64
+`ET_EXEC` y crea `woody` por defecto; también admite una ruta de salida como
+segundo argumento. **Todavía no cifra ni ejecuta el programa original**: inserta
+un stub de prueba que imprime el mensaje y termina. Su validación de entradas y
+gestión de errores aún no están completas; no debe utilizarse con archivos que
+no se puedan perder ni con datos no fiables. La salida se sobrescribe si ya
+existe, incluso si apunta al archivo de entrada: usa copias y un directorio de
+pruebas hasta que se implemente una protección adecuada.
+
+`make test-inserter` compila un ejecutable de prueba no PIE en un directorio
+temporal y comprueba que las dos rutas de salida ejecutan el stub de prueba.
+No demuestra la integración del stub real ni el funcionamiento general con ELF.
+
 ## Estado de entrada del stub
 
 El stub preserva todos los registros generales x86-64, incluido `rdx` (que el
