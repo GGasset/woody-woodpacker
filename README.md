@@ -5,23 +5,40 @@ El [contrato inicial de integración](docs/contrato_integracion.md) recoge las
 decisiones y restricciones previstas para conectar cifrado, stub e inserter;
 la integración completa todavía está pendiente.
 
+La [revisión frente al mandatory](docs/revision_mandatory.md) recoge la evidencia
+actual, las restricciones y los pendientes antes de dar la entrega por completa.
+
 ## Primera integración del empaquetador
 
-`make` compila `woody_woodpacker`. La primera integración acepta únicamente
-ELF64 x86-64 `ET_EXEC` estáticos con una sección `.text` verificable y crea
+`make` compila `woody_woodpacker`. La integración acepta ELF64 x86-64
+`ET_EXEC` estáticos y ejecutables dinámicos no PIE y PIE (`ET_DYN`),
+con una sección `.text` verificable, y crea
 `woody` por defecto; también admite una ruta de salida como segundo argumento.
 Genera y muestra una clave BTEA, cifra `.text` e inserta el stub real, que
-descifra y salta al entry original. **Los ELF dinámicos y PIE todavía se
-rechazan**, por lo que el proyecto no cumple aún el alcance del subject.
+descifra y salta al entry original. Para los dinámicos valida la tabla dinámica,
+los símbolos y las relocaciones RELA admitidas antes de cifrar. Rechaza
+`preinit`, IFUNC definidos en el ejecutable, `IRELATIVE`, `TEXTREL`, REL/RELR,
+destinos de relocación no escribibles y metadatos o funciones dinámicas no
+admitidos. Se requiere un `PT_PHDR` existente para reubicar la tabla de segmentos.
+También conserva el caso mínimo `ET_DYN` sin intérprete ni tabla dinámica.
+No se garantiza compatibilidad con cualquier ELF: `.text` debe tener entre 8 y
+131068 bytes cifrables, estar respaldada por secciones y ocupar páginas RX sin
+solapamientos con otros segmentos. Los estáticos PIE con tabla dinámica siguen
+rechazándose. Las bibliotecas y el intérprete deben ser compatibles con el ABI
+probado y no invocar código cifrado del ejecutable antes de su entry; no se
+analizan dependencias, `LD_PRELOAD` ni cargadores alternativos.
 La validación de entradas y gestión de errores no están completas; usa copias
 y un directorio de pruebas. Por precaución, rechaza cualquier ruta de salida que ya
 exista, en lugar de sobrescribirla; una escritura fallida puede dejar un archivo
 parcial que hay que eliminar antes de volver a intentarlo.
 
-`make test-inserter` compila un ejecutable estático no PIE en un directorio
-temporal y comprueba cifrado, stub real, argumentos, salida y código de retorno.
-También prueba algunos ELF inválidos y la protección de archivos existentes.
-No demuestra el funcionamiento general con ELF ni con programas dinámicos o PIE.
+`make test-inserter` compila ejecutables estáticos, dinámicos no PIE y PIE en un
+directorio temporal. Comprueba cifrado, stub real, argumentos, entorno, TLS,
+constructores, `atexit`, destructores, inicialización/finalización de una biblioteca
+compartida y código de retorno, con enlace perezoso e inmediato. También prueba
+el `ET_DYN` mínimo, rechazo de `preinit` e IFUNC reales, tablas dinámicas manipuladas,
+relocaciones inseguras y protección de archivos existentes. No es un verificador
+exhaustivo del formato ELF ni demuestra compatibilidad con cualquier biblioteca.
 
 ## Estado de entrada del stub
 

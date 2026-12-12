@@ -1,8 +1,8 @@
 # Contrato de integración: cifrado, stub e inserter
 
 Este documento fija una primera versión del contrato de la issue #4. Es una
-base de trabajo para #2 y #6, no una descripción de una integración ya
-implementada ni una garantía de compatibilidad con cualquier ELF. Las
+base de trabajo para #2 y #6; la sección de estado refleja la implementación
+actual, pero no garantiza compatibilidad con cualquier ELF. Las
 decisiones pueden revisarse si la integración demuestra que son insuficientes.
 
 ## Estado y contrato de la primera integración
@@ -13,8 +13,8 @@ a 4096 bytes, actualiza `e_phoff`, `e_phnum`, `e_entry` y, si existe, `PT_PHDR`.
 No desplaza los segmentos originales. Esto aún no demuestra que todos los ELF
 aceptados puedan cargarse: hay que ampliar las validaciones y pruebas.
 
-Actualmente solo acepta ELF64 little-endian x86-64 `ET_EXEC` sin `PT_INTERP`
-ni `PT_DYNAMIC`, con hasta 1024 program headers, y una sección `.text` con
+Actualmente acepta ELF64 little-endian x86-64 `ET_EXEC` estáticos y dinámicos,
+y PIE dinámicos `ET_DYN`, con hasta 1024 program headers, y una sección `.text` con
 el entry dentro de un único segmento RX. Se cifra el prefijo múltiplo de cuatro
 de `.text`, se inserta el stub real y se parchean clave, longitud y deltas.
 Los offsets y el blob se generan juntos a partir del mismo objeto sin
@@ -22,18 +22,22 @@ relocaciones. La salida se crea exclusivamente si no existe; no se
 sobrescriben archivos previos. Una escritura fallida puede dejar salida parcial.
 Estas limitaciones describen el código actual, no sustituyen los objetivos de
 integración y compatibilidad descritos a continuación. La compatibilidad con
-estáticos arbitrarios y el rechazo seguro de todos los ELF manipulados aún no
-están demostrados.
+estáticos arbitrarios, cargadores alternativos y el rechazo seguro de todos los
+ELF manipulados aún no están demostrados. No se analizan las dependencias ni el
+entorno del cargador: bibliotecas, resolutores externos o `LD_PRELOAD` que llamen
+al código cifrado del ejecutable antes del entry quedan fuera del soporte.
 
 ### Recorrido actual, paso a paso
 
-1. Se comprueba la cabecera y los rangos de la tabla de segmentos. Se rechazan
-   intérprete y tabla dinámica, y se busca `.text` mediante la tabla de nombres
-   de secciones. Su entry debe estar dentro de ella.
+1. Se comprueba la cabecera y los rangos de la tabla de segmentos; se requieren
+   cargas ordenadas, direcciones inferiores a 2^47 y páginas de carga disjuntas.
+   Se busca `.text` mediante la tabla de nombres de secciones. Su entry debe
+   estar dentro de ella y sus bytes no pueden solapar cabeceras ni otras cargas.
 2. Se comprueba que las páginas de `.text` coinciden con un único `PT_LOAD` RX,
    sin otros segmentos de carga que compartan dichas páginas. Los últimos 0–3
    bytes se dejan intactos; el resto debe medir entre 8 y 131068 bytes.
-3. Se leen exactamente 16 bytes de `/dev/urandom`. El inserter añade la nueva
+3. En dinámicos se valida el recorrido del cargador descrito a continuación.
+   Se leen exactamente 16 bytes de `/dev/urandom`. El inserter añade la nueva
    tabla y el stub ensamblado en un segmento RX, conservando el entry original.
 4. Se cifra el prefijo en una copia alineada y se escribe en su posición original
    del archivo. Se parchean la clave y la longitud en bytes. Las direcciones
@@ -47,6 +51,34 @@ están demostrados.
 solapados. El límite de 1024 program headers es una restricción de esta etapa,
 no un límite general del formato ELF. No se debe inferir de estas comprobaciones
 que cualquier estático aceptado sea seguro o que todos los ELF válidos funcionen.
+
+### Subconjunto dinámico implementado
+
+- Se requiere un único `PT_INTERP` terminado en NUL, un `PT_DYNAMIC` acotado y
+  terminado en `DT_NULL`, y un `PT_PHDR` original coherente. Se actualiza este
+  último para que el cargador reciba la tabla reubicada y calcule la base del PIE.
+- Los metadatos deben estar respaldados por cargas, fuera del texto cifrado;
+  las secciones asignadas deben ser coherentes y los símbolos dinámicos deben
+  coincidir con `DT_SYMTAB`. Se validan tamaños y nombres antes de acceder a ellos.
+- Se aceptan relocaciones RELA `NONE`, `RELATIVE`, `64`, `GLOB_DAT`, `JUMP_SLOT`,
+  `COPY`, `DTPMOD64`, `DTPOFF64`, `TPOFF64` y `TLSDESC`. Sus índices se acotan;
+  los destinos completos deben estar en una carga escribible no ejecutable.
+  `COPY` usa el tamaño del símbolo y `TLSDESC` ocupa 16 bytes.
+- Se comprueba el prefijo `DT_RELACOUNT`. Se rechazan `IRELATIVE`, IFUNC definidos
+  en el ejecutable, `DT_PREINIT_ARRAY`/`DT_PREINIT_ARRAYSZ`, `TEXTREL`, REL, RELR,
+  etiquetas desconocidas y flags fuera del subconjunto implementado. Este rechazo
+  es deliberado: no se descifra antes de la ejecución de callbacks del cargador.
+- Los constructores y destructores normales del ejecutable se prueban con el
+  arranque de libc del entorno. Las bibliotecas compartidas no se cifran y pueden
+  ejecutar inicializadores antes del stub; por tanto el mensaje WOODY no tiene
+  por qué ser la primera salida si una dependencia imprime durante su arranque.
+- Sin intérprete se sigue rechazando `PT_DYNAMIC`; el `ET_DYN` mínimo sin tablas
+  de relocación es un fixture controlado, no una prueba de independencia de
+  posición para código arbitrario. PIE estático convencional sigue pendiente.
+
+Estas comprobaciones no sustituyen un verificador completo de todas las tablas
+internas ELF ni un análisis del comportamiento de las dependencias. El soporte
+se prueba con el ABI y el cargador Linux x86-64 del entorno de desarrollo.
 
 ## Alcance y selección de la región
 
