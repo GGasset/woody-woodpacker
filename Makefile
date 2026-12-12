@@ -44,6 +44,9 @@ test-stub-entry:
 
 test-inserter: $(PACKER)
 	CC="$(CC)" python3 tests/test_inserter.py
+	CC="$(CC)" python3 tests/test_symsize.py
+	CC="$(CC)" python3 tests/test_early_entries.py
+	CC="$(CC)" python3 tests/test_external_preinit.py
 
 test-errors: $(STUB_HEADER)
 	CC="$(CC)" python3 tests/test_inserter_errors.py
@@ -59,6 +62,9 @@ test: test-inserter test-stub test-stub-entry test-errors test-libft test-symbol
 probe-compatibility: $(PACKER)
 	CC="$(CC)" python3 tests/probe_compatibility.py
 
+probe-early-calls: $(PACKER)
+	CC="$(CC)" python3 tests/probe_early_calls.py
+
 clean:
 	rm -f $(STUB_OBJ) $(STUB_LINKED) $(STUB_HEADER)
 
@@ -69,4 +75,4 @@ re:
 	$(MAKE) fclean
 	$(MAKE) all
 
-.PHONY: all clean fclean re test test-stub test-stub-entry test-inserter test-errors test-libft test-symbols probe-compatibility
+.PHONY: all clean fclean re test test-stub test-stub-entry test-inserter test-errors test-libft test-symbols probe-compatibility probe-early-calls

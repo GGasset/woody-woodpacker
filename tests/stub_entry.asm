@@ -25,6 +25,11 @@ _start:
     lea rdi, [rel saved_stack]
     cld
     rep movsq
+%ifdef TEST_CALLBACK
+.seed:
+    movdqu xmm0, [rel vector_value]
+    movdqu xmm15, [rel vector_value]
+%endif
     mov rax, 1
     mov rbx, 2
     mov rcx, 3
@@ -40,10 +45,26 @@ _start:
     mov r13, 13
     mov r14, 14
     mov r15, 15
+%ifdef TEST_CALLBACK
+    call callback_template
+    inc dword [rel callback_calls]
+    cmp dword [rel callback_calls], 2
+    jb .seed
+    xor edi, edi
+    jmp exit
+%else
     jmp stub_base
+%endif
 
 destination:
+%ifdef TEST_CALLBACK
+    push rax
+    lea rax, [rsp + 16]
+    cmp rax, [rel saved_rsp]
+    pop rax
+%else
     cmp rsp, [rel saved_rsp]
+%endif
     jne fail
     cmp rdx, 4
     jne fail_rdx
@@ -77,6 +98,9 @@ destination:
     jne fail
     mov rcx, [rel stack_words]
     mov rsi, rsp
+%ifdef TEST_CALLBACK
+    add rsi, 8
+%endif
     lea rdi, [rel saved_stack]
     cld
     repe cmpsq
@@ -85,6 +109,17 @@ destination:
     ; The all-zero ciphertext must have been transformed by BTEA.
     cmp qword [rel encrypted], 0
     je fail
+%endif
+%ifdef TEST_CALLBACK
+    pcmpeqb xmm0, [rel vector_value]
+    pmovmskb eax, xmm0
+    cmp eax, 0xffff
+    jne fail
+    pcmpeqb xmm15, [rel vector_value]
+    pmovmskb eax, xmm15
+    cmp eax, 0xffff
+    jne fail
+    ret
 %endif
     xor edi, edi
     jmp exit
@@ -104,8 +139,11 @@ exit:
 
 align 4096, db 0x90
 encrypted: dq 0
+align 16, db 0x90
+vector_value: dq 0x123456789abcdef0, 0xfedcba9876543210
 
 section .bss
 saved_rsp: resq 1
+callback_calls: resd 1
 stack_words: resq 1
 saved_stack: resq 4096

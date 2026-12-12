@@ -20,13 +20,17 @@ static void fail(const char *message)
 	exit(1);
 }
 
-static void deny_mprotect(unsigned int prot)
+static void deny_mprotect(unsigned int prot, uintptr_t address)
 {
 	struct sock_filter filter[] = {
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mprotect, 0, 3),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mprotect, 0, 7),
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, prot, 0, 1),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, prot, 0, 5),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(address >> 32), 0, 3),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)address, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
 		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 	};
@@ -164,20 +168,21 @@ int main(int argc, char **argv)
 	memcpy(stub + offsets[3], &delta, sizeof(delta));
 	if (mprotect(area, total, PROT_READ | PROT_EXEC))
 		fail("mprotect");
-	if (getenv("DENY_PROT")) {
-		unsigned int prot = (unsigned int)strtoul(getenv("DENY_PROT"), NULL, 10);
+	if (getenv("DENY_PROT") || getenv("DENY_STUB_PROT")) {
+		int guard = getenv("DENY_STUB_PROT") != NULL;
+		unsigned int prot = (unsigned int)strtoul(getenv(guard ? "DENY_STUB_PROT" : "DENY_PROT"), NULL, 10);
 		child = fork();
 		if (child < 0)
 			fail("fork");
 		if (child == 0) {
-			deny_mprotect(prot);
+			deny_mprotect(prot, (uintptr_t)(guard ? stub : data) & ~(page - 1));
 			((int (*)(void))stub)();
 			_exit(99);
 		}
 		if (waitpid(child, &status, 0) < 0)
 			fail("waitpid");
 		if (!WIFEXITED(status) || WEXITSTATUS(status) != 1 ||
-			memcmp(data, prot == 7 ? cipher : expected, bytes)) {
+			memcmp(data, !guard && prot == 7 ? cipher : expected, bytes)) {
 			fprintf(stderr, "incorrect failure behavior for protection %u\n", prot);
 			return 2;
 		}
@@ -186,8 +191,9 @@ int main(int argc, char **argv)
 	if (getenv("DENY_WRITE"))
 		deny_write();
 	result = ((int (*)(void))stub)();
+	if (result == 0x12345678) result = ((int (*)(void))stub)();
 	if (result != 0x12345678 || memcmp(data, expected, bytes) ||
-		!pages_are_rx(data, bytes, page)) {
+		!pages_are_rx(data, bytes, page) || !pages_are_rx(stub, (size_t)stub_size, page)) {
 		fprintf(stderr, "wrong destination, data or permissions (n=%zu, positive=%d)\n", n, positive);
 		return 1;
 	}

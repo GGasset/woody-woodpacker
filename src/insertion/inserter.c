@@ -14,6 +14,11 @@
 #include "../encryption/btea.h"
 #include "../libft/libft.h"
 
+/* gABI DT_SYMTABSZ may be newer than the host's elf.h. */
+#ifndef DT_SYMTABSZ
+#define DT_SYMTABSZ 39
+#endif
+
 #ifndef true
 #define true 1
 #define false 0
@@ -490,13 +495,101 @@ static int writable_target(arr elf, uint64_t addr, uint64_t size)
 	return found == 1;
 }
 
+/* A protected resolver must start in file-backed RX code, not BSS or data. */
+static int executable_address(arr elf, uint64_t addr)
+{
+	Elf64_Ehdr h;
+	Elf64_Phdr p;
+	int found = 0;
+	ft_memcpy(&h, elf.arr, sizeof(h));
+	for (size_t i = 0; i < h.e_phnum; i++)
+	{
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		if (p.p_type != PT_LOAD || addr < p.p_vaddr || addr - p.p_vaddr >= p.p_filesz) continue;
+		if ((p.p_flags & (PF_R | PF_W | PF_X)) != (PF_R | PF_X) || found++) return 0;
+	}
+	return found == 1;
+}
+
+typedef struct {
+	uint64_t offset, target;
+	int in_place; /* 0: pointer patch; 1/5: entry jump, without/with ENDBR64 */
+} callback_patch;
+
+typedef struct {
+	callback_patch *patches;
+	size_t count, capacity;
+} callback_plan;
+
+static int plan_patch(callback_plan *plan, uint64_t offset, uint64_t target, int in_place)
+{
+	if (!plan) return 1;
+	uint64_t width = in_place ? (uint64_t)in_place + 4 : 8;
+	if (offset > UINT64_MAX - width) return 0;
+	for (size_t i = 0; i < plan->count; i++)
+	{
+		uint64_t other_width = plan->patches[i].in_place ? (uint64_t)plan->patches[i].in_place + 4 : 8;
+		if (offset < plan->patches[i].offset + other_width && plan->patches[i].offset < offset + width) return 0;
+	}
+	if (plan->count == plan->capacity)
+	{
+		size_t capacity = plan->capacity ? plan->capacity * 2 : 8;
+		if (capacity < plan->capacity || capacity > SIZE_MAX / sizeof(callback_patch)) return 0;
+		plan->patches = ft_realloc(plan->patches, plan->count * sizeof(callback_patch),
+			capacity * sizeof(callback_patch), 1);
+		if (!plan->patches) { plan->count = plan->capacity = 0; return 0; }
+		plan->capacity = capacity;
+	}
+	plan->patches[plan->count++] = (callback_patch){offset, target, in_place};
+	return 1;
+}
+
+static int plan_callback(callback_plan *plan, uint64_t offset, uint64_t target)
+{
+	return plan_patch(plan, offset, target, 0);
+}
+
+/* Preserve symbol values and pointer identity: only the original entry bytes
+ * temporarily jump to a gate. Aliases share a gate; overlapping entries fail. */
+static int plan_export(arr elf, Elf64_Shdr text, callback_plan *plan, Elf64_Sym sym)
+{
+	uint64_t length = text.sh_size & ~(uint64_t)3, addr = sym.st_value;
+	if (addr < text.sh_addr || addr - text.sh_addr >= length) return 1;
+	uint64_t offset = text.sh_offset + addr - text.sh_addr;
+	uint64_t skip = 0;
+	unsigned char *bytes = (unsigned char *)elf.arr + offset;
+	if (length - (addr - text.sh_addr) >= 4 && bytes[0] == 0xf3 && bytes[1] == 0x0f &&
+		bytes[2] == 0x1e && bytes[3] == 0xfa) skip = 4; /* keep ENDBR64 for IBT */
+	if (sym.st_size < skip + 5 || length - (addr - text.sh_addr) < skip + 5) return 0;
+	for (size_t i = 0; i < plan->count; i++)
+		if (plan->patches[i].in_place && plan->patches[i].offset == offset &&
+			plan->patches[i].target == addr) return 1;
+	return plan_patch(plan, offset, addr, (int)skip + 1);
+}
+
+static int readonly_metadata(arr elf, Elf64_Shdr text, uint64_t addr,
+	uint64_t size, uint64_t *off)
+{
+	Elf64_Ehdr h;
+	Elf64_Phdr p;
+	if (!metadata_offset(elf, addr, size, text, off)) return 0;
+	ft_memcpy(&h, elf.arr, sizeof(h));
+	for (size_t i = 0; i < h.e_phnum; i++)
+	{
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		if (p.p_type == PT_LOAD && p.p_offset < *off + size && *off < p.p_offset + p.p_filesz &&
+			(p.p_flags & (PF_R | PF_W)) != PF_R) return 0;
+	}
+	return 1;
+}
+
 static int safe_rela(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size,
-	Elf64_Shdr symbols, int plt, uint64_t relative_count)
+	Elf64_Shdr symbols, int plt, uint64_t relative_count, int self_relocating, callback_plan *plan)
 {
 	uint64_t off;
 	if (!size) return addr == 0 && relative_count == 0;
 	if (size % sizeof(Elf64_Rela) || relative_count > size / sizeof(Elf64_Rela) ||
-		!metadata_offset(elf, addr, size, text, &off)) return 0;
+		!readonly_metadata(elf, text, addr, size, &off)) return 0;
 	for (uint64_t i = 0; i < size; i += sizeof(Elf64_Rela))
 	{
 		Elf64_Rela r;
@@ -509,11 +602,17 @@ static int safe_rela(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size,
 		if (index >= symbols.sh_size / sizeof(symbol)) return 0;
 		ft_memcpy(&symbol, (char *)elf.arr + symbols.sh_offset + index * sizeof(symbol), sizeof(symbol));
 		if (type == R_X86_64_NONE) continue;
-		if (plt && type != R_X86_64_JUMP_SLOT && type != R_X86_64_TLSDESC) return 0;
+		if (self_relocating && type != R_X86_64_RELATIVE && type != R_X86_64_IRELATIVE) return 0;
+		if (plt && type != R_X86_64_JUMP_SLOT && type != R_X86_64_TLSDESC &&
+			type != R_X86_64_IRELATIVE) return 0;
 		switch (type)
 		{
 		case R_X86_64_RELATIVE:
 			if (index) return 0;
+			break;
+		case R_X86_64_IRELATIVE:
+			if (index || r.r_addend < 0 || !executable_address(elf, (uint64_t)r.r_addend) ||
+				!plan_callback(self_relocating ? 0 : plan, off + i + 16, (uint64_t)r.r_addend)) return 0;
 			break;
 		case R_X86_64_64: case R_X86_64_GLOB_DAT: case R_X86_64_JUMP_SLOT:
 		case R_X86_64_DTPMOD64: case R_X86_64_DTPOFF64: case R_X86_64_TPOFF64:
@@ -525,7 +624,7 @@ static int safe_rela(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size,
 			width = 16;
 			break;
 		default:
-			/* Includes IRELATIVE: its resolver runs before the stub. */
+			/* Unknown relocation semantics remain unsupported. */
 			return 0;
 		}
 		if (!writable_target(elf, r.r_offset, width)) return 0;
@@ -533,7 +632,7 @@ static int safe_rela(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size,
 	return 1;
 }
 
-/* Decode RELR without applying it: the interpreter relocates before our entry.
+/* Decode RELR without applying it: the interpreter or static startup relocates.
  * An even entry is an address; an odd entry covers the next 63 pointer slots. */
 static int safe_relr(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size)
 {
@@ -641,7 +740,8 @@ static int hash_symbol_count(arr elf, Elf64_Shdr text, uint64_t addr,
 }
 
 static int dynamic_symbols(arr elf, Elf64_Shdr text, uint64_t addr,
-	uint64_t straddr, uint64_t hash, uint64_t gnu_hash, Elf64_Shdr *symbols)
+	uint64_t straddr, uint64_t strsize, uint64_t hash, uint64_t gnu_hash, uint64_t symsize,
+	int has_symsize, Elf64_Shdr *symbols)
 {
 	uint64_t count = 0, gnu_count = 0, off;
 	if ((!hash && !gnu_hash) ||
@@ -649,6 +749,12 @@ static int dynamic_symbols(arr elf, Elf64_Shdr text, uint64_t addr,
 		(gnu_hash && !hash_symbol_count(elf, text, gnu_hash, 1, &gnu_count))) return 0;
 	if (hash && gnu_hash && gnu_count && count != gnu_count) return 0;
 	if (!hash) count = gnu_count;
+	if (has_symsize)
+	{
+		if (!symsize || symsize % sizeof(Elf64_Sym) ||
+			(count && count != symsize / sizeof(Elf64_Sym))) return 0;
+		count = symsize / sizeof(Elf64_Sym);
+	}
 	if (!count)
 	{
 		/* Supported empty-GNU-hash layout: dynstr immediately follows dynsym.
@@ -665,6 +771,7 @@ static int dynamic_symbols(arr elf, Elf64_Shdr text, uint64_t addr,
 	}
 	if (!count || count > elf.len / sizeof(Elf64_Sym) ||
 		!metadata_offset(elf, addr, count * sizeof(Elf64_Sym), text, &off)) return 0;
+	if (has_symsize && addr < straddr + strsize && straddr < addr + symsize) return 0;
 	symbols->sh_addr = addr;
 	symbols->sh_offset = off;
 	symbols->sh_size = count * sizeof(Elf64_Sym);
@@ -736,10 +843,119 @@ static int safe_versions(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t count
 	return 1;
 }
 
-/* This is deliberately not a general dynamic-linker verifier. Accept the
- * ordinary RELA/RELR ABI, reject pre-entry callbacks and unknown dynamic features.
+/* A preinit slot must have exactly one whole-pointer producer. Known own
+ * pointers receive callback gates. An imported FUNC + zero addend stays entirely
+ * loader-owned: moving its result to a wrapper would change observable identity
+ * before preinit (e.g. INITFIRST). Calls back to public main entries use the
+ * in-place export gates planned above, not a rewritten external pointer. */
+static int preinit_rela_writer(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size,
+	Elf64_Shdr symbols, uint64_t slot, uint64_t *patch, uint64_t *target,
+	unsigned *writers, int *external)
+{
+	uint64_t off;
+	if (!size) return 1;
+	if (!metadata_offset(elf, addr, size, text, &off)) return 0;
+	for (uint64_t i = 0; i < size; i += sizeof(Elf64_Rela))
+	{
+		Elf64_Rela r;
+		Elf64_Sym symbol;
+		ft_memcpy(&r, (char *)elf.arr + off + i, sizeof(r));
+		uint32_t type = ELF64_R_TYPE(r.r_info), index = ELF64_R_SYM(r.r_info);
+		if (index >= symbols.sh_size / sizeof(symbol)) return 0;
+		ft_memcpy(&symbol, (char *)elf.arr + symbols.sh_offset + index * sizeof(symbol), sizeof(symbol));
+		uint64_t width = type == R_X86_64_TLSDESC ? 16 : type == R_X86_64_COPY ? symbol.st_size : 8;
+		if (type == R_X86_64_NONE || !width) continue;
+		if (r.r_offset > UINT64_MAX - width) return 0;
+		if (r.r_offset >= slot + 8 || slot >= r.r_offset + width) continue;
+		if (r.r_offset != slot || (*writers)++) return 0;
+		if (type == R_X86_64_64 && index && r.r_addend == 0 &&
+			symbol.st_shndx == SHN_UNDEF && ELF64_ST_TYPE(symbol.st_info) == STT_FUNC &&
+			ELF64_ST_BIND(symbol.st_info) == STB_GLOBAL &&
+			ELF64_ST_VISIBILITY(symbol.st_other) == STV_DEFAULT)
+		{
+			*external = 1;
+			continue;
+		}
+		if (type != R_X86_64_RELATIVE || index || r.r_addend < 0) return 0;
+		*patch = off + i + 16;
+		*target = (uint64_t)r.r_addend;
+	}
+	return 1;
+}
+
+static int preinit_relr_writer(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size,
+	uint64_t slot, unsigned *writers)
+{
+	uint64_t off, next = 0;
+	if (!size) return 1;
+	if (!metadata_offset(elf, addr, size, text, &off)) return 0;
+	/* Encoding and arithmetic were already checked by safe_relr. */
+	for (uint64_t i = 0; i < size; i += 8)
+	{
+		uint64_t entry;
+		ft_memcpy(&entry, (char *)elf.arr + off + i, 8);
+		if (!(entry & 1))
+		{
+			if (entry < slot + 8 && slot < entry + 8 && (entry != slot || (*writers)++)) return 0;
+			next = entry + 8;
+		}
+		else
+		{
+			for (unsigned bit = 1; bit < 64; bit++)
+			{
+				uint64_t target = next + (bit - 1) * 8;
+				if ((entry & ((uint64_t)1 << bit)) && target < slot + 8 && slot < target + 8 &&
+					(target != slot || (*writers)++)) return 0;
+			}
+			next += 63 * 8;
+		}
+	}
+	return 1;
+}
+
+static int safe_preinit(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size,
+	uint64_t rela, uint64_t relasz, uint64_t jmprel, uint64_t pltsz,
+	uint64_t relr, uint64_t relrsz, Elf64_Shdr symbols, callback_plan *plan)
+{
+	Elf64_Ehdr h;
+	uint64_t off;
+	ft_memcpy(&h, elf.arr, sizeof(h));
+	if (!size) return addr == 0;
+	if (addr % 8 || size % 8 || !metadata_offset(elf, addr, size, text, &off)) return 0;
+	if (h.e_shnum)
+	{
+		int matched = 0;
+		for (size_t i = 0; i < h.e_shnum; i++)
+		{
+			Elf64_Shdr s;
+			ft_memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
+			if (s.sh_type != SHT_PREINIT_ARRAY || s.sh_addr != addr) continue;
+			if (matched++ || !(s.sh_flags & SHF_ALLOC) || s.sh_offset != off || s.sh_size != size ||
+				s.sh_entsize != 8) return 0;
+		}
+		if (!matched) return 0;
+	}
+	for (uint64_t i = 0; i < size; i += 8)
+	{
+		unsigned writers = 0;
+		int external = 0;
+		uint64_t patch = off + i, target;
+		ft_memcpy(&target, (char *)elf.arr + patch, 8);
+		if (!preinit_relr_writer(elf, text, relr, relrsz, addr + i, &writers) ||
+			!preinit_rela_writer(elf, text, rela, relasz, symbols, addr + i, &patch, &target, &writers, &external) ||
+			!preinit_rela_writer(elf, text, jmprel, pltsz, symbols, addr + i, &patch, &target, &writers, &external) ||
+			(h.e_type == ET_DYN && writers != 1)) return 0;
+		if (external) continue; /* Preserve slot, relocation, symbol and version. */
+		if (!executable_address(elf, target) ||
+			!plan_callback(plan, patch, target)) return 0;
+	}
+	return 1;
+}
+
+/* Not a general dynamic-linker verifier: validate the supported RELA/RELR ABI,
+ * record gates for known own callbacks, and reject unknown dynamic features.
  * Use sections when present, otherwise bound tables through loads and hashes. */
-static int safe_loader(arr elf, Elf64_Shdr text)
+static int safe_loader(arr elf, Elf64_Shdr text, callback_plan *plan)
 {
 	Elf64_Ehdr h;
 	Elf64_Phdr p, dynamic = {0};
@@ -749,10 +965,13 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 	uint64_t syment = 0, relaent = 0, pltrel = 0, off;
 	uint64_t relative_count = 0, straddr = 0, strsize = 0, stroff = 0;
 	uint64_t initaddr = 0, initsz = 0, finiaddr = 0, finisz = 0;
+	uint64_t preinitaddr = 0, preinitsz = 0;
 	uint64_t relr = 0, relrsz = 0, relrent = 0;
 	uint64_t hash = 0, gnu_hash = 0, versym = 0;
+	uint64_t symsize = 0;
+	int has_symsize = 0;
 	uint64_t verneed = 0, verneednum = 0, verdef = 0, verdefnum = 0;
-	unsigned relr_tags = 0;
+	unsigned relr_tags = 0, preinit_tags = 0;
 	ft_memcpy(&h, elf.arr, sizeof(h));
 	for (size_t i = 0; i < h.e_phnum; i++)
 	{
@@ -773,10 +992,9 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 		if (p.p_type != PT_LOAD && p.p_type != PT_PHDR && p.p_filesz &&
 			(!metadata_offset(elf, p.p_vaddr, p.p_filesz, text, &off) || off != p.p_offset)) return 0;
 	}
-	/* With no interpreter, retain only the minimal relocation-free subset. */
-	if (!interps)
+	/* With no dynamic table, retain the minimal relocation-free subset. */
+	if (!interps && !dynamics)
 	{
-		if (dynamics) return 0;
 		for (size_t i = 0; i < h.e_shnum; i++)
 		{
 			ft_memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
@@ -785,6 +1003,10 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 		}
 		return 1;
 	}
+	/* Static PIE starts at our stub before any original startup code executes.
+	 * Do not interpret ET_EXEC + PT_DYNAMIC as this self-relocating ABI. */
+	int self_relocating = !interps;
+	if (self_relocating && h.e_type != ET_DYN) return 0;
 	if (dynamics != 1 || !dynamic.p_filesz ||
 		dynamic.p_filesz / sizeof(Elf64_Dyn) > 1024 ||
 		dynamic.p_filesz % sizeof(Elf64_Dyn) ||
@@ -807,12 +1029,6 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 			if (symbols.sh_size || s.sh_entsize != sizeof(Elf64_Sym) ||
 				s.sh_size % sizeof(Elf64_Sym)) return 0;
 			symbols = s;
-			for (uint64_t j = 0; j < s.sh_size; j += sizeof(Elf64_Sym))
-			{
-				Elf64_Sym sym;
-				ft_memcpy(&sym, (char *)elf.arr + s.sh_offset + j, sizeof(sym));
-				if (ELF64_ST_TYPE(sym.st_info) == STT_GNU_IFUNC && sym.st_shndx != SHN_UNDEF) return 0;
-			}
 		}
 	}
 	for (uint64_t i = 0; i < dynamic.p_filesz; i += sizeof(Elf64_Dyn))
@@ -840,20 +1056,26 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 		case DT_PLTREL: pltrel = d.d_un.d_val; break;
 		case DT_SYMTAB: symaddr = d.d_un.d_ptr; break;
 		case DT_SYMENT: syment = d.d_un.d_val; break;
+		case DT_SYMTABSZ: symsize = d.d_un.d_val; has_symsize = 1; break;
 		case DT_RELACOUNT: relative_count = d.d_un.d_val; break;
 		case DT_STRSZ: strsize = d.d_un.d_val; break;
 		case DT_INIT_ARRAYSZ: initsz = d.d_un.d_val; break;
 		case DT_FINI_ARRAYSZ: finisz = d.d_un.d_val; break;
+		case DT_PREINIT_ARRAY: preinitaddr = d.d_un.d_ptr; preinit_tags |= 1; break;
+		case DT_PREINIT_ARRAYSZ: preinitsz = d.d_un.d_val; preinit_tags |= 2; break;
 		case DT_FLAGS:
 			if (d.d_un.d_val & ~(uint64_t)(DF_ORIGIN | DF_SYMBOLIC | DF_BIND_NOW | DF_STATIC_TLS)) return 0;
 			break;
 		case DT_FLAGS_1:
 			if (d.d_un.d_val & ~(uint64_t)(DF_1_NOW | DF_1_PIE | DF_1_NODEFLIB | DF_1_ORIGIN)) return 0;
 			break;
-		case DT_PREINIT_ARRAY: case DT_PREINIT_ARRAYSZ: case DT_TEXTREL:
+		case DT_TEXTREL:
 			return 0;
 		case DT_NEEDED: case DT_SONAME: case DT_RPATH: case DT_RUNPATH:
+			if (self_relocating) return 0;
+			break;
 		case DT_DEBUG: case DT_BIND_NOW:
+			break;
 		case DT_VERNEEDNUM: verneednum = d.d_un.d_val; break;
 		case DT_VERDEFNUM: verdefnum = d.d_un.d_val; break;
 		case DT_STRTAB: case DT_HASH: case DT_GNU_HASH: case DT_PLTGOT:
@@ -887,7 +1109,7 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 	{
 		uint16_t maximum_version = 1;
 		if (syment != sizeof(Elf64_Sym) ||
-			!dynamic_symbols(elf, text, symaddr, straddr, hash, gnu_hash, &symbols) ||
+			!dynamic_symbols(elf, text, symaddr, straddr, strsize, hash, gnu_hash, symsize, has_symsize, &symbols) ||
 			!safe_versions(elf, text, verneed, verneednum, 0, stroff, strsize, &maximum_version) ||
 			!safe_versions(elf, text, verdef, verdefnum, 1, stroff, strsize, &maximum_version)) return 0;
 		if (versym)
@@ -901,6 +1123,13 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 				if ((version & 0x7fff) > maximum_version) return 0;
 			}
 		}
+	}
+	else if (has_symsize)
+	{
+		Elf64_Shdr bounded = {0};
+		if (!dynamic_symbols(elf, text, symaddr, straddr, strsize, hash, gnu_hash, symsize, 1, &bounded) ||
+			bounded.sh_addr != symbols.sh_addr || bounded.sh_offset != symbols.sh_offset ||
+			bounded.sh_size != symbols.sh_size) return 0;
 	}
 	if (relr_tags)
 	{
@@ -926,7 +1155,18 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 	{
 		Elf64_Sym sym;
 		ft_memcpy(&sym, (char *)elf.arr + symbols.sh_offset + i, sizeof(sym));
-		if (ELF64_ST_TYPE(sym.st_info) == STT_GNU_IFUNC && sym.st_shndx != SHN_UNDEF) return 0;
+		if (!self_relocating && ELF64_ST_TYPE(sym.st_info) == STT_FUNC &&
+			sym.st_shndx != SHN_UNDEF && sym.st_shndx < SHN_LORESERVE &&
+			(ELF64_ST_BIND(sym.st_info) == STB_GLOBAL || ELF64_ST_BIND(sym.st_info) == STB_WEAK) &&
+			(ELF64_ST_VISIBILITY(sym.st_other) == STV_DEFAULT || ELF64_ST_VISIBILITY(sym.st_other) == STV_PROTECTED) &&
+			!plan_export(elf, text, plan, sym)) return 0;
+		if (ELF64_ST_TYPE(sym.st_info) == STT_GNU_IFUNC && sym.st_shndx != SHN_UNDEF)
+		{
+			if (sym.st_shndx >= SHN_LORESERVE || (h.e_shnum && sym.st_shndx >= h.e_shnum) ||
+				!executable_address(elf, sym.st_value) ||
+				!readonly_metadata(elf, text, symbols.sh_addr, symbols.sh_size, &off) ||
+				!plan_callback(self_relocating ? 0 : plan, symbols.sh_offset + i + 8, sym.st_value)) return 0;
+		}
 		if (sym.st_name >= strsize || !ft_memchr((char *)elf.arr + stroff + sym.st_name, 0, strsize - sym.st_name)) return 0;
 	}
 	for (uint64_t i = 0; i < dynamic.p_filesz; i += sizeof(Elf64_Dyn))
@@ -937,11 +1177,14 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 		if ((d.d_tag == DT_NEEDED || d.d_tag == DT_SONAME || d.d_tag == DT_RPATH || d.d_tag == DT_RUNPATH) &&
 			(d.d_un.d_val >= strsize || !ft_memchr((char *)elf.arr + stroff + d.d_un.d_val, 0, strsize - d.d_un.d_val))) return 0;
 	}
-	return symbols.sh_size && symaddr == symbols.sh_addr &&
+	if (!(symbols.sh_size && symaddr == symbols.sh_addr &&
 		syment == sizeof(Elf64_Sym) && (!relasz || relaent == sizeof(Elf64_Rela)) &&
 		(!pltsz || pltrel == DT_RELA) &&
-		safe_rela(elf, text, rela, relasz, symbols, 0, relative_count) &&
-		safe_rela(elf, text, jmprel, pltsz, symbols, 1, 0);
+		safe_rela(elf, text, rela, relasz, symbols, 0, relative_count, self_relocating, plan) &&
+		safe_rela(elf, text, jmprel, pltsz, symbols, 1, 0, self_relocating, plan))) return 0;
+	return (!preinit_tags || preinit_tags == 3) &&
+		safe_preinit(elf, text, preinitaddr, preinitsz, rela, relasz, jmprel, pltsz,
+			relr, relrsz, symbols, self_relocating ? 0 : plan);
 }
 
 static int random_key(uint32_t key[4])
@@ -960,7 +1203,7 @@ static int random_key(uint32_t key[4])
 	return offset == 16;
 }
 
-static int patch_and_encrypt(arr elf, Elf64_Shdr text, uint64_t original_entry, const uint32_t key[4])
+static int patch_and_encrypt(arr elf, Elf64_Shdr text, uint64_t original_entry, const uint32_t key[4], callback_plan *plan)
 {
 	Elf64_Ehdr *h = elf.arr;
 	Elf64_Phdr *p = (Elf64_Phdr *)((char *)elf.arr + h->e_phoff) + h->e_phnum - 1;
@@ -979,13 +1222,79 @@ static int patch_and_encrypt(arr elf, Elf64_Shdr text, uint64_t original_entry, 
 	ft_memcpy(stub + ENC_DELTA_OFFSET, &enc_delta, 8);
 	ft_memcpy(stub + ENC_LEN_OFFSET, &length, 8);
 	ft_memcpy(stub + ENTRY_DELTA_OFFSET, &entry_delta, 8);
+	uint64_t records = sizeof(stub_blob) + plan->count * CALLBACK_TEMPLATE_SIZE, count = 0;
+	for (size_t i = 0; i < plan->count; i++)
+	{
+		callback_patch patch = plan->patches[i];
+		if (!patch.in_place) continue;
+		uint64_t addr = text.sh_addr + patch.offset - text.sh_offset;
+		uint64_t skip = (uint64_t)patch.in_place - 1;
+		uint64_t wrapper = stub_vaddr + sizeof(stub_blob) + i * CALLBACK_TEMPLATE_SIZE;
+		int64_t jump = (int64_t)wrapper - (int64_t)(addr + skip + 5);
+		if (jump < INT32_MIN || jump > INT32_MAX) return 0;
+		int32_t displacement = (int32_t)jump;
+		int64_t delta = (int64_t)addr - (int64_t)stub_vaddr;
+		unsigned char *entry = (unsigned char *)elf.arr + patch.offset;
+		ft_memcpy(stub + records + count * 24, &delta, 8);
+		ft_memcpy(stub + records + count * 24 + 8, entry, skip + 5);
+		stub[records + count * 24 + 17] = (unsigned char)(skip + 5);
+		if (skip) { entry[0] = 0xf3; entry[1] = 0x0f; entry[2] = 0x1e; entry[3] = 0xfa; }
+		entry[skip] = 0xe9;
+		ft_memcpy(entry + skip + 1, &displacement, 4);
+		count++;
+	}
+	ft_memcpy(stub + ENTRY_RECORDS_DELTA_OFFSET, &records, 8);
+	ft_memcpy(stub + ENTRY_RECORDS_COUNT_OFFSET, &count, 8);
 	return 1;
+}
+
+static arr append_callback_stub(arr elf, callback_plan *plan)
+{
+	arr failure = {0, 0};
+	if (plan->count > (SIZE_MAX - sizeof(stub_blob)) / (CALLBACK_TEMPLATE_SIZE + 24))
+	{ free(elf.arr); return failure; }
+	size_t size = sizeof(stub_blob) + plan->count * (CALLBACK_TEMPLATE_SIZE + 24);
+	unsigned char *blob = (unsigned char *)stub_blob;
+	if (plan->count)
+	{
+		blob = malloc(size);
+		if (!blob) { free(elf.arr); return failure; }
+		ft_memcpy(blob, stub_blob, sizeof(stub_blob));
+		for (size_t i = sizeof(stub_blob); i < size; i++) blob[i] = 0;
+		for (size_t i = 0; i < plan->count; i++)
+			ft_memcpy(blob + sizeof(stub_blob) + i * CALLBACK_TEMPLATE_SIZE,
+				stub_blob + CALLBACK_TEMPLATE_OFFSET, CALLBACK_TEMPLATE_SIZE);
+	}
+	size_t original_size = elf.len;
+	elf = append_stub_elf64(elf, blob, size, 0, true);
+	if (plan->count) free(blob);
+	if (!elf.arr) return elf;
+	Elf64_Ehdr *h = elf.arr;
+	Elf64_Phdr *p = (Elf64_Phdr *)((char *)elf.arr + h->e_phoff) + h->e_phnum - 1;
+	uint64_t start = p->p_offset + h->e_phnum * sizeof(Elf64_Phdr) + sizeof(stub_blob);
+	for (size_t i = 0; i < plan->count; i++)
+	{
+		callback_patch patch = plan->patches[i];
+		uint64_t addr = h->e_entry + sizeof(stub_blob) + i * CALLBACK_TEMPLATE_SIZE;
+		uint64_t width = patch.in_place ? (uint64_t)patch.in_place + 4 : 8;
+		if (patch.offset > original_size || original_size - patch.offset < width || addr > INT64_MAX ||
+			h->e_entry > INT64_MAX - DECRYPT_ONCE_OFFSET || patch.target > INT64_MAX)
+		{ free(elf.arr); return failure; }
+		int64_t gate_delta = (int64_t)(h->e_entry + DECRYPT_ONCE_OFFSET) - (int64_t)addr;
+		int64_t target_delta = (int64_t)patch.target - (int64_t)addr;
+		unsigned char *wrapper = (unsigned char *)elf.arr + start + i * CALLBACK_TEMPLATE_SIZE;
+		ft_memcpy(wrapper + CALLBACK_GATE_DELTA_OFFSET - CALLBACK_TEMPLATE_OFFSET, &gate_delta, 8);
+		ft_memcpy(wrapper + CALLBACK_TARGET_DELTA_OFFSET - CALLBACK_TEMPLATE_OFFSET, &target_delta, 8);
+		if (!patch.in_place) ft_memcpy((char *)elf.arr + patch.offset, &addr, 8);
+	}
+	return elf;
 }
 
 int main(int argc, char **argv)
 {
 	uint32_t key[4];
 	Elf64_Shdr text = {0};
+	callback_plan plan = {0};
 
 	if (argc < 2 || argc > 3) { fprintf(stderr, "Usage: ./woody_woodpacker <infile> [outfile]\n"); return 1;}
 
@@ -997,19 +1306,21 @@ int main(int argc, char **argv)
 	{ fprintf(stderr, "Invalid or unsupported ELF64 x86-64 layout.\n"); free(elf.arr); return 1; }
 	if (!select_text(elf, &text))
 	{ fprintf(stderr, "Unsupported or unsafe .text region.\n"); free(elf.arr); return 1; }
-	if (!safe_loader(elf, text))
-	{ fprintf(stderr, "Unsupported loader metadata, relocation, or pre-entry code.\n"); free(elf.arr); return 1; }
+	if (!safe_loader(elf, text, &plan))
+	{ fprintf(stderr, "Unsupported loader metadata, relocation, or pre-entry code.\n"); free(plan.patches); free(elf.arr); return 1; }
 	if (!random_key(key))
-	{ fprintf(stderr, "Could not generate encryption key.\n"); free(elf.arr); return 1; }
+	{ fprintf(stderr, "Could not generate encryption key.\n"); free(plan.patches); free(elf.arr); return 1; }
 	uint64_t original_entry = ((Elf64_Ehdr *)elf.arr)->e_entry;
-	elf = append_stub_elf64(elf, (unsigned char *)stub_blob, sizeof(stub_blob), 0, true);
+	elf = append_callback_stub(elf, &plan);
 	if (!elf.arr)
 	{
+		free(plan.patches);
 		fprintf(stderr, "Invalid or unsupported ELF, or insertion failed.\n");
 		return 1;
 	}
-	if (!patch_and_encrypt(elf, text, original_entry, key))
-	{ fprintf(stderr, "Could not encrypt or patch stub.\n"); free(elf.arr); return 1; }
+	if (!patch_and_encrypt(elf, text, original_entry, key, &plan))
+	{ fprintf(stderr, "Could not encrypt or patch stub.\n"); free(plan.patches); free(elf.arr); return 1; }
+	free(plan.patches);
 	
 	char *outfile = 0;
 	if (argc < 3)

@@ -54,7 +54,7 @@ def without_sections(data):
     return result
 
 
-def test_sectionless(tmp, binary, env=None, prefix=b""):
+def test_sectionless(tmp, binary, env=None, prefix=b"", callback_offsets=()):
     data = without_sections(binary.read_bytes())
     fixture, output = tmp / (binary.name + "-sectionless"), tmp / (binary.name + "-sectionless.out")
     fixture.write_bytes(data)
@@ -88,6 +88,8 @@ def test_sectionless(tmp, binary, env=None, prefix=b""):
     expected[start:start + length] = after[start:start + length]
     for offset, size in ((24, 8), (32, 8), (56, 2)):
         expected[offset:offset + size] = after[offset:offset + size]
+    for offset in callback_offsets:
+        expected[offset:offset + 8] = after[offset:offset + 8]
     if after[:len(data)] != expected:
         raise AssertionError("sectionless packing changed bytes outside header fields/ciphertext")
     for binding in ("", "1"):
@@ -126,6 +128,87 @@ def check_relocated_headers(before, after):
     if [p for p in output[:-1] if p[0] != 6] != [p for p in original if p[0] != 6]:
         raise AssertionError("an original program header was lost or modified")
     return not present
+
+
+def early_patch_offsets(data):
+    headers = [p for _, p in program_headers(data)]
+    if not any(p[0] == 3 for p in headers):
+        return []
+
+    def file_offset(addr):
+        p = next(p for p in headers if p[0] == 1 and p[3] <= addr < p[3] + p[5])
+        return p[2] + addr - p[3]
+
+    dynamic = next(p for p in headers if p[0] == 2)
+    tags = {}
+    for offset in range(dynamic[2], dynamic[2] + dynamic[5], 16):
+        tag, value = struct.unpack_from("<qQ", data, offset)
+        if not tag:
+            break
+        tags[tag] = value
+    patches, relas = [], []
+    for addr, size in ((tags.get(7, 0), tags.get(8, 0)),
+                       (tags.get(23, 0), tags.get(2, 0))):
+        if not size:
+            continue
+        start = file_offset(addr)
+        for offset in range(start, start + size, 24):
+            target, info, addend = struct.unpack_from("<QQq", data, offset)
+            relas.append((offset, target, info, addend))
+            if info == 37:
+                patches.append(offset + 16)
+    symbols = next(s for _, s in sections(data) if s[1] == 11)
+    for offset in range(symbols[4], symbols[4] + symbols[5], 24):
+        _, info, _, shndx, _, _ = struct.unpack_from("<IBBHQQ", data, offset)
+        if info & 15 == 10 and shndx:
+            patches.append(offset + 8)
+    for slot in range(tags.get(32, 0), tags.get(32, 0) + tags.get(33, 0), 8):
+        producer = [offset + 16 for offset, target, info, _ in relas if target == slot and info == 8]
+        patches.append(producer[0] if producer else file_offset(slot))
+    return patches
+
+
+def check_early_binary(tmp, binary):
+    before = binary.read_bytes()
+    offsets = early_patch_offsets(before)
+    env = dict(os.environ, WOODY_TEST="environment")
+    baseline = subprocess.run([str(binary), "argument"], cwd=tmp, env=env,
+                              capture_output=True, timeout=10)
+    if baseline.returncode != 42:
+        raise AssertionError(f"invalid early callback baseline: {binary.name}: {baseline}")
+    output = tmp / (binary.name + ".out")
+    packed = run([str(PACKER), str(binary), str(output)], tmp)
+    if packed.stderr or not re.fullmatch(rb"key_value: [0-9A-F]{32}\n", packed.stdout):
+        raise AssertionError("invalid early callback packer report")
+    after = output.read_bytes()
+    check_relocated_headers(before, after)
+    entry = struct.unpack_from("<Q", before, 24)[0]
+    text = next(s for _, s in sections(before) if s[1] == 1 and s[3] <= entry < s[3] + s[5])
+    expected = bytearray(before)
+    start, size = text[4], text[5] & ~3
+    if before[start:start + size] == after[start:start + size]:
+        raise AssertionError("early callback text is not encrypted")
+    expected[start:start + size] = after[start:start + size]
+    for offset, size in [(24, 8), (32, 8), (56, 2), *((offset, 8) for offset in offsets)]:
+        expected[offset:offset + size] = after[offset:offset + size]
+    if after[:len(before)] != expected:
+        raise AssertionError("unexpected changes outside ciphertext/header/callback fields")
+    for offset in offsets:
+        target = struct.unpack_from("<Q", after, offset)[0]
+        load = program_headers(after)[-1][1]
+        if not load[3] <= target < load[3] + load[5] or before[offset:offset + 8] == after[offset:offset + 8]:
+            raise AssertionError("callback not redirected into appended executable load")
+    for binding in ("", "1"):
+        for _ in range(3):
+            result = subprocess.run([str(output), "argument"], cwd=tmp,
+                                    env=dict(env, LD_BIND_NOW=binding), capture_output=True, timeout=10)
+            if (result.returncode != 42 or result.stdout != b"....WOODY....\n" + baseline.stdout or
+                    result.stderr != baseline.stderr):
+                raise AssertionError(f"early callback behavior/order changed: {binary.name}: {result}")
+    if binary.read_bytes() != before:
+        raise AssertionError("early callback original modified")
+    test_sectionless(tmp, binary, env, callback_offsets=offsets)
+    print(f"OK: {binary.name}: {len(offsets)} gates, original callback order, exactly one decryption/message")
 
 
 def test_missing_phdr(tmp, binary):
@@ -284,7 +367,7 @@ def test_sectionless_metadata(tmp, binary):
             reject(data, "sectionless-" + binary.name + "-" + name, tmp)
 
 
-def test_relr(tmp):
+def test_relr(tmp, static=False):
     source = tmp / "relr.c"
     source.write_text('''
 #include <unistd.h>
@@ -302,9 +385,10 @@ int main(int argc, char **argv) {
     return 42;
 }
 ''')
-    for extra, name in [([], "relr-pie"), (["-Wl,-z,now"], "relr-pie-now")]:
+    prefix = "relr-static-pie" if static else "relr-pie"
+    for extra, name in [([], prefix), (["-Wl,-z,now"], prefix + "-now")]:
         binary, output = tmp / name, tmp / (name + ".out")
-        run([os.environ.get("CC", "cc"), "-fPIE", "-pie", "-Wl,-z,pack-relative-relocs",
+        run([os.environ.get("CC", "cc"), "-fPIE", "-static-pie" if static else "-pie", "-Wl,-z,pack-relative-relocs",
              *extra, str(source), "-o", str(binary)], tmp)
         before = binary.read_bytes()
         relr_offset, relr = next((offset, s) for offset, s in sections(before) if s[1] == 19)
@@ -363,9 +447,10 @@ int main(int argc, char **argv) {
             reject(without_sections(data), "sectionless-" + name, tmp)
     for tag in (35, 36, 37):
         data = bytearray(before)
-        # DT_NEEDED may repeat: isolate the missing-tag check, not duplicate rejection.
-        needed = struct.unpack_from("<Q", before, tags[1] + 8)[0]
-        struct.pack_into("<qQ", data, tags[tag], 1, needed)
+        # Remove the tag without introducing dependencies or duplicate tags.
+        end = dyn[2] + dyn[5]
+        data[tags[tag]:end - 16] = data[tags[tag] + 16:end]
+        data[end - 16:end] = bytes(16)
         reject(data, f"relr-missing-tag-{tag}", tmp)
         reject(without_sections(data), f"sectionless-relr-missing-tag-{tag}", tmp)
         data = bytearray(before)
@@ -408,6 +493,324 @@ int main(int argc, char **argv) {
     struct.pack_into("<I", data, offset + 4, p[1] & ~4)
     reject(data, "relr-table-unreadable-load", tmp)
     reject(without_sections(data), "sectionless-relr-table-unreadable-load", tmp)
+
+
+def test_dynamic_callbacks(tmp):
+    library = tmp / "early-library.c"
+    library.write_text(r'''
+#include <unistd.h>
+extern int selected(int);
+extern int application_callback(void);
+#ifdef EXPORTED_IFUNC
+static int (*volatile pointer)(int) = selected;
+#else
+static int selected_later(int n) { return n + 1; }
+static int (*volatile pointer)(int) = selected_later;
+#endif
+__attribute__((constructor)) static void init(void) {
+    if (pointer(41) != 42 || application_callback() != 42) _exit(91);
+    write(1, "LIBINIT\n", 8);
+}
+__attribute__((destructor)) static void fini(void) { write(1, "LIBFINI\n", 8); }
+int library_function(void) { return pointer(41); }
+''')
+    # This host's loader rejects a DSO relocation against an executable IFUNC
+    # in PIE as a circular dependency. Do not call that broken original support.
+    for flags, name in [(["-DEXPORTED_IFUNC"], "early-exec"), ([], "early-pie")]:
+        run([os.environ.get("CC", "cc"), "-shared", "-fPIC", *flags, str(library),
+             "-o", str(tmp / ("lib" + name + ".so"))], tmp)
+    source = tmp / "early-combined.c"
+    source.write_text(r'''
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static __thread int tls = 40;
+static int sequence, count;
+static int implementation(int n) { return n + 1; }
+static int (*resolve(void))(int) {
+    static const char message[] = "RESOLVER\n";
+    long result;
+    __asm__ volatile("syscall" : "=a"(result)
+                     : "0"(1L), "D"(1L), "S"(message), "d"(sizeof(message) - 1)
+                     : "rcx", "r11", "memory");
+    return implementation;
+}
+int selected(int) __attribute__((ifunc("resolve")));
+int alternate(int) __attribute__((ifunc("resolve")));
+static int (*volatile pointer)(int) = alternate;
+extern int library_function(void);
+static void early(int argc, char **argv, char **env) {
+    int found = 0;
+    for (unsigned i = 0; env[i]; i++)
+        if (!strcmp(env[i], "WOODY_TEST=environment")) found = 1;
+    if (argc != 2 || strcmp(argv[1], "argument") || !found || sequence++) _exit(92);
+    tls += 2;
+    write(1, "PREINIT1\n", 9);
+}
+static void middle(void) { if (sequence != 1) _exit(93); count++; }
+static void last(void) {
+    if (sequence++ != 1 || count != 128) _exit(94);
+    write(1, "PREINIT2\n", 9);
+}
+__attribute__((section(".preinit_array"), used))
+static void (*const callbacks[])(void) = {
+    (void (*)(void))early,
+''' + ",".join(["middle"] * 128) + r''', last
+};
+int application_callback(void) { return sequence == 2 ? tls : 0; }
+static void cleanup(void) { write(1, "CLEANUP\n", 8); }
+__attribute__((constructor)) static void init(void) { write(1, "INIT\n", 5); }
+__attribute__((destructor)) static void fini(void) { write(1, "FINI\n", 5); }
+int main(int argc, char **argv) {
+    if (argc != 2 || strcmp(argv[1], "argument") || !getenv("WOODY_TEST") ||
+        strcmp(getenv("WOODY_TEST"), "environment") || atexit(cleanup) ||
+        pointer(41) != 42 || selected(41) != 42 || library_function() != 42) return 95;
+    write(1, "MAIN\n", 5);
+    write(2, "EARLY STDERR\n", 13);
+    return application_callback();
+}
+''')
+    fixtures = {}
+    for flags, name in [(["-no-pie"], "callbacks-exec"),
+                        (["-no-pie", "-Wl,-z,now"], "callbacks-exec-now"),
+                        (["-fPIE", "-pie"], "callbacks-pie"),
+                        (["-fPIE", "-pie", "-Wl,-z,now"], "callbacks-pie-now"),
+                        (["-fPIE", "-pie", "-Wl,-z,pack-relative-relocs"], "callbacks-pie-relr"),
+                        (["-fPIE", "-pie", "-Wl,-z,pack-relative-relocs", "-Wl,-z,now"], "callbacks-pie-relr-now"),
+                        (["-fPIE", "-pie", "-Wl,--hash-style=sysv"], "callbacks-pie-sysv"),
+                        (["-fPIE", "-pie", "-Wl,--hash-style=both"], "callbacks-pie-both")]:
+        binary = tmp / name
+        dependency = "-learly-exec" if "-no-pie" in flags else "-learly-pie"
+        run([os.environ.get("CC", "cc"), *flags, "-Wl,--export-dynamic", str(source),
+             "-L" + str(tmp), "-Wl,-rpath," + str(tmp), dependency, "-o", str(binary)], tmp)
+        fixtures[name] = binary
+        if len(early_patch_offsets(binary.read_bytes())) < 133:
+            raise AssertionError("fixture must exercise multiple IFUNC and preinit gates across pages")
+        check_early_binary(tmp, binary)
+
+    original = fixtures["callbacks-pie"].read_bytes()
+    phdrs = [p for _, p in program_headers(original)]
+    dynamic = next(p for p in phdrs if p[0] == 2)
+    tags = {}
+    for offset in range(dynamic[2], dynamic[2] + dynamic[5], 16):
+        tag, value = struct.unpack_from("<qQ", original, offset)
+        if not tag:
+            break
+        tags[tag] = (offset, value)
+
+    def file_offset(addr):
+        p = next(p for p in phdrs if p[0] == 1 and p[3] <= addr < p[3] + p[5])
+        return p[2] + addr - p[3]
+
+    symbols = next(s for _, s in sections(original) if s[1] == 11)
+    symbol = next(offset for offset in range(symbols[4], symbols[4] + symbols[5], 24)
+                  if original[offset + 4] & 15 == 10)
+    rela_start = file_offset(tags[7][1])
+    preinit_relas = [offset for offset in range(rela_start, rela_start + tags[8][1], 24)
+                    if tags[32][1] <= struct.unpack_from("<Q", original, offset)[0] < tags[32][1] + tags[33][1]]
+    first, second = preinit_relas[:2]
+    plt_start = file_offset(tags[23][1])
+    irelative = next(offset for offset in range(plt_start, plt_start + tags[2][1], 24)
+                     if struct.unpack_from("<Q", original, offset + 8)[0] == 37)
+    readonly = next(p[3] for p in phdrs if p[0:2] == (1, 4))
+    writable = next(p[3] for p in phdrs if p[0:2] == (1, 6))
+    mutations = [
+        ("preinit-size", tags[33][0] + 8, "<Q", tags[33][1] - 1),
+        ("preinit-zero-size", tags[33][0] + 8, "<Q", 0),
+        ("preinit-overflow", tags[32][0] + 8, "<Q", 2**64 - 8),
+        ("preinit-over-ciphertext", tags[32][0] + 8, "<Q", struct.unpack_from("<Q", original, 24)[0]),
+        ("preinit-ro-function", first + 16, "<Q", readonly),
+        ("preinit-data-function", first + 16, "<Q", writable),
+        ("preinit-unmapped-function", first + 16, "<Q", 1 << 46),
+        ("preinit-negative-function", first + 16, "<q", -1),
+        ("preinit-duplicate-writer", second, "<Q", tags[32][1]),
+        ("preinit-overlapping-writer", second, "<Q", tags[32][1] + 4),
+        ("ifunc-ro-resolver", symbol + 8, "<Q", readonly),
+        ("ifunc-data-resolver", symbol + 8, "<Q", writable),
+        ("ifunc-unmapped-resolver", symbol + 8, "<Q", 1 << 46),
+        ("ifunc-absolute-resolver", symbol + 6, "<H", 0xfff1),
+        ("ifunc-reserved-section", symbol + 6, "<H", 0xffff),
+        ("dynamic-irelative-symbol", irelative + 8, "<Q", (1 << 32) | 37),
+        ("dynamic-irelative-ro-resolver", irelative + 16, "<Q", readonly),
+        ("dynamic-irelative-data-resolver", irelative + 16, "<Q", writable),
+        ("dynamic-irelative-unmapped-resolver", irelative + 16, "<Q", 1 << 46),
+        ("dynamic-irelative-negative-resolver", irelative + 16, "<q", -1),
+    ]
+    for name, offset, fmt, value in mutations:
+        data = bytearray(original)
+        struct.pack_into(fmt, data, offset, value)
+        reject(data, name, tmp)
+        reject(without_sections(data), "sectionless-" + name, tmp)
+    for tag in (32, 33):
+        data = bytearray(original)
+        end = dynamic[2] + dynamic[5]
+        data[tags[tag][0]:end - 16] = data[tags[tag][0] + 16:end]
+        data[end - 16:end] = bytes(16)
+        reject(data, f"preinit-missing-{tag}", tmp)
+        reject(without_sections(data), f"sectionless-preinit-missing-{tag}", tmp)
+        data = bytearray(original)
+        struct.pack_into("<qQ", data, tags[21][0], tag, 0)
+        reject(data, f"preinit-duplicate-{tag}", tmp)
+        reject(without_sections(data), f"sectionless-preinit-duplicate-{tag}", tmp)
+    for kind in (0, 1, 6, 8, 16, 36, 37):
+        data = bytearray(original)
+        # Disable the relative-prefix fast path so the preinit producer check,
+        # not just RELACOUNT, sees unsupported or missing pointer producers.
+        struct.pack_into("<Q", data, tags[0x6ffffff9][0] + 8, 0)
+        struct.pack_into("<Q", data, first + 8, kind | ((1 << 32) if kind in (6, 8) else 0))
+        reject(data, f"preinit-producer-type-{kind}", tmp)
+        reject(without_sections(data), f"sectionless-preinit-producer-type-{kind}", tmp)
+    section_offset, section = next((offset, s) for offset, s in sections(original) if s[1] == 16)
+    for name, offset, fmt, value in [("type", 4, "<I", 1), ("size", 32, "<Q", section[5] - 8),
+                                     ("entry", 56, "<Q", 16), ("flags", 8, "<Q", 0)]:
+        data = bytearray(original)
+        struct.pack_into(fmt, data, section_offset + offset, value)
+        reject(data, "preinit-section-" + name, tmp)
+    for name, addr in [("rela-writable", tags[7][1]), ("ifunc-symbols-writable", symbols[3])]:
+        data = bytearray(original)
+        offset, p = next((offset, p) for offset, p in program_headers(data)
+                         if p[0] == 1 and p[3] <= addr < p[3] + p[5])
+        struct.pack_into("<I", data, offset + 4, p[1] | 2)
+        reject(data, name, tmp)
+        reject(without_sections(data), "sectionless-" + name, tmp)
+
+    relr_original = fixtures["callbacks-pie-relr"].read_bytes()
+    relr_section = next(s for _, s in sections(relr_original) if s[1] == 19)
+    array = next(s for _, s in sections(relr_original) if s[1] == 16)
+    for name, value in [("readonly", 0), ("unmapped", 1 << 46), ("data", array[3])]:
+        data = bytearray(relr_original)
+        struct.pack_into("<Q", data, array[4], value)
+        reject(data, "preinit-relr-" + name, tmp)
+        reject(without_sections(data), "sectionless-preinit-relr-" + name, tmp)
+    next_addr = 0
+    for offset in range(relr_section[4], relr_section[4] + relr_section[5], 8):
+        entry = struct.unpack_from("<Q", relr_original, offset)[0]
+        if not entry & 1:
+            next_addr = entry + 8
+            continue
+        bit = next((bit for bit in range(1, 64) if entry & (1 << bit) and
+                    array[3] <= next_addr + (bit - 1) * 8 < array[3] + array[5]), None)
+        if bit is not None:
+            data = bytearray(relr_original)
+            struct.pack_into("<Q", data, offset, entry & ~(1 << bit))
+            reject(data, "preinit-relr-missing-writer", tmp)
+            reject(without_sections(data), "sectionless-preinit-relr-missing-writer", tmp)
+            break
+        next_addr += 63 * 8
+    else:
+        raise AssertionError("preinit RELR fixture lacks bitmap slots")
+
+
+def test_static_pie(tmp, binary):
+    original = binary.read_bytes()
+    headers = program_headers(original)
+    if (struct.unpack_from("<H", original, 16)[0] != 3 or
+            any(p[0] == 3 for _, p in headers)):
+        raise AssertionError("static PIE must be ET_DYN without PT_INTERP")
+    dynamic = next(p for _, p in headers if p[0] == 2)
+    tags = {}
+    for offset in range(dynamic[2], dynamic[2] + dynamic[5], 16):
+        tag, value = struct.unpack_from("<qQ", original, offset)
+        if not tag:
+            break
+        tags[tag] = (offset, value)
+
+    def file_offset(addr):
+        p = next(p for _, p in headers if p[0] == 1 and p[3] <= addr < p[3] + p[5])
+        return p[2] + addr - p[3]
+
+    rela, size = file_offset(tags[23][1]), tags[2][1]
+    resolver = next(offset for offset in range(rela, rela + size, 24)
+                    if struct.unpack_from("<Q", original, offset + 8)[0] == 37)
+    text = next(s for _, s in sections(original) if s[1] == 1 and
+                s[3] <= struct.unpack_from("<Q", original, 24)[0] < s[3] + s[5])
+    readonly = next(p for _, p in headers if p[0:2] == (1, 4))
+    writable = next(p for _, p in headers if p[0:2] == (1, 6))
+    mutations = [
+        ("exec-dynamic-without-interpreter", 16, "<H", 2),
+        ("needed-without-interpreter", tags[21][0], "<q", 1),
+        ("irelative-symbol", resolver + 8, "<Q", (1 << 32) | 37),
+        ("irelative-negative-resolver", resolver + 16, "<q", -1),
+        ("irelative-data-resolver", resolver + 16, "<Q", writable[3]),
+        ("irelative-ro-resolver", resolver + 16, "<Q", readonly[3]),
+        ("irelative-unmapped-resolver", resolver + 16, "<Q", 1 << 46),
+        ("irelative-bss-resolver", resolver + 16, "<Q", writable[3] + writable[5]),
+        ("irelative-text-target", resolver, "<Q", text[3]),
+        ("irelative-ro-target", resolver, "<Q", readonly[3]),
+        ("irelative-cross-load-target", resolver, "<Q", writable[3] + writable[6] - 4),
+        ("irelative-unmapped-target", resolver, "<Q", 1 << 46),
+        ("static-symbolic-relocation", resolver + 8, "<Q", 6),
+        ("static-relative-in-plt", resolver + 8, "<Q", 8),
+        ("static-bad-relacount", tags[0x6ffffff9][0] + 8, "<Q", tags[8][1] // 24 + 1),
+        ("static-empty-gnu-hash-stride", tags[5][0] + 8, "<Q", tags[6][1] + 1),
+    ]
+    for name, offset, fmt, value in mutations:
+        data = bytearray(original)
+        struct.pack_into(fmt, data, offset, value)
+        reject(data, name, tmp)
+        reject(without_sections(data), "sectionless-" + name, tmp)
+
+    data = without_sections(original)
+    struct.pack_into("<I", data, file_offset(tags[0x6ffffef5][1]) + 4, 2)
+    reject(data, "sectionless-static-empty-gnu-hash-symoffset", tmp)
+
+    # A real resolver executes code in the encrypted region. A raw syscall
+    # avoids depending on libc/TLS initialization during early IFUNC resolution.
+    source = tmp / "static-resolver.c"
+    source.write_text(r'''
+#include <unistd.h>
+static int implementation(void) { return 42; }
+static int (*resolve(void))(void) {
+    static const char message[] = "RESOLVER\n";
+    long result;
+    __asm__ volatile("syscall" : "=a"(result)
+                     : "0"(1L), "D"(1L), "S"(message), "d"(sizeof(message) - 1)
+                     : "rcx", "r11", "memory");
+    return implementation;
+}
+int selected(void) __attribute__((ifunc("resolve")));
+static int (*volatile pointer)(void) = selected;
+int main(void) {
+    if (write(2, "RESOLVER STDERR\n", 16) != 16) return 99;
+    return pointer();
+}
+''')
+    for flags, name in [([], "static-resolver"),
+                        (["-Wl,-z,pack-relative-relocs"], "static-resolver-relr")]:
+        fixture = tmp / name
+        run([os.environ.get("CC", "cc"), "-fPIE", "-static-pie", *flags,
+             str(source), "-o", str(fixture)], tmp)
+        before = fixture.read_bytes()
+        shdrs = [s for _, s in sections(before)]
+        symtab = next(s for s in shdrs if s[1] == 2)
+        strings = shdrs[symtab[6]]
+        resolver_addr = None
+        for offset in range(symtab[4], symtab[4] + symtab[5], 24):
+            name_offset, _, _, _, value, _ = struct.unpack_from("<IBBHQQ", before, offset)
+            start = strings[4] + name_offset
+            if before[start:before.index(b"\0", start)] == b"resolve":
+                resolver_addr = value
+                break
+        entry = struct.unpack_from("<Q", before, 24)[0]
+        text = next(s for s in shdrs if s[1] == 1 and s[3] <= entry < s[3] + s[5])
+        if resolver_addr is None or not text[3] <= resolver_addr < text[3] + (text[5] & ~3):
+            raise AssertionError("custom IFUNC resolver must be inside the encrypted text")
+        baseline = subprocess.run([str(fixture)], cwd=tmp, capture_output=True, timeout=10)
+        if (baseline.returncode != 42 or baseline.stdout != b"RESOLVER\n" or
+                baseline.stderr != b"RESOLVER STDERR\n"):
+            raise AssertionError(f"invalid self-relocation baseline: {baseline}")
+        output = tmp / (name + ".out")
+        run([str(PACKER), str(fixture), str(output)], tmp)
+        check_relocated_headers(before, output.read_bytes())
+        for _ in range(3):
+            result = subprocess.run([str(output)], cwd=tmp, capture_output=True, timeout=10)
+            if (result.returncode != 42 or result.stdout != b"....WOODY....\nRESOLVER\n" or
+                    result.stderr != baseline.stderr):
+                raise AssertionError(f"decryption/resolver order changed: {result}")
+        if fixture.read_bytes() != before:
+            raise AssertionError("static resolver input modified")
+        test_sectionless(tmp, fixture)
+    print("OK: static PIE self-relocation and IFUNC execute after decryption")
 
 
 def main():
@@ -587,7 +990,12 @@ int main(int argc, char **argv) {
                             (["-fPIE", "-pie", "-Wl,-z,now"], "dynamic-pie-now"),
                             (["-fPIE", "-pie", "-Wl,-z,pack-relative-relocs"], "dynamic-pie-relr"),
                             (["-fPIE", "-pie", "-Wl,-z,pack-relative-relocs", "-Wl,-z,now"],
-                             "dynamic-pie-relr-now"),
+                              "dynamic-pie-relr-now"),
+                            (["-fPIE", "-static-pie"], "static-pie"),
+                            (["-fPIE", "-static-pie", "-Wl,-z,now"], "static-pie-now"),
+                            (["-fPIE", "-static-pie", "-Wl,-z,pack-relative-relocs"], "static-pie-relr"),
+                            (["-fPIE", "-static-pie", "-Wl,--hash-style=sysv"], "static-pie-sysv"),
+                            (["-fPIE", "-static-pie", "-Wl,--hash-style=both"], "static-pie-both"),
                             (["-no-pie", "-Wl,--hash-style=sysv"], "dynamic-sysv"),
                             (["-fPIE", "-pie", "-Wl,--hash-style=both"], "dynamic-pie-both"),
                             (["-fPIE", "-pie", "-Wl,--export-dynamic",
@@ -597,9 +1005,6 @@ int main(int argc, char **argv) {
             dynamic_binaries[name] = binary
             before = binary.read_bytes()
             output = tmp / (name + ".out")
-            packed = run([str(PACKER), str(binary), str(output)], tmp)
-            if not re.fullmatch(rb"key_value: [0-9A-F]{32}\n", packed.stdout):
-                raise AssertionError("invalid dynamic key output")
             env = dict(os.environ, WOODY_TEST="environment")
             baseline = subprocess.run([str(binary), "argument"], cwd=tmp, env=env,
                                       capture_output=True, timeout=10)
@@ -607,6 +1012,9 @@ int main(int argc, char **argv) {
                     baseline.stdout != b"INIT\nDYNAMIC ORIGINAL\nCLEANUP\nFINI\n" or
                     baseline.stderr != b"DYNAMIC STDERR\n"):
                 raise AssertionError(f"invalid dynamic fixture: {baseline}")
+            packed = run([str(PACKER), str(binary), str(output)], tmp)
+            if packed.stderr or not re.fullmatch(rb"key_value: [0-9A-F]{32}\n", packed.stdout):
+                raise AssertionError("invalid dynamic key output")
             for binding in ("", "1"):
                 for _ in range(3):
                     result = subprocess.run([str(output), "argument"], cwd=tmp,
@@ -618,7 +1026,7 @@ int main(int argc, char **argv) {
             if binary.read_bytes() != before:
                 raise AssertionError("dynamic input modified")
             check_relocated_headers(before, output.read_bytes())
-            if name.startswith("dynamic-pie"):
+            if name.startswith(("dynamic-pie", "static-pie")):
                 addresses = set()
                 for _ in range(5):
                     result = subprocess.run([str(output), "address"], cwd=tmp,
@@ -778,29 +1186,27 @@ int main(void) { return selected(); }
             baseline = subprocess.run([str(binary)], cwd=tmp, capture_output=True, timeout=10)
             if baseline.returncode != 42:
                 raise AssertionError("IFUNC fixture did not execute")
-            reject(binary.read_bytes(), name + "-rejected", tmp)
-            reject(without_sections(binary.read_bytes()), "sectionless-" + name + "-rejected", tmp)
+            check_early_binary(tmp, binary)
 
-        # The dynamic loader may call executable code before e_entry.  These
-        # inputs must remain rejected until that path is handled, not merely
-        # until ordinary dynamically linked hello-world programs happen to work.
+        # The loader calls these before e_entry; wrappers must decrypt first.
         early_source = tmp / "early.c"
         early_source.write_text('''
 #include <unistd.h>
 static void early(void) { write(1, "PREINIT\\n", 8); }
 __attribute__((section(".preinit_array"), used))
 static void (*const preinit)(void) = early;
-int main(void) { write(1, "MAIN\\n", 5); return 0; }
+int main(void) { write(1, "MAIN\\n", 5); return 42; }
 ''')
         for flags, name in [(["-no-pie"], "preinit-exec"),
-                            (["-fPIE", "-pie"], "preinit-pie")]:
+                            (["-fPIE", "-pie"], "preinit-pie"),
+                            (["-fPIE", "-static-pie"], "preinit-static-pie"),
+                            (["-fPIE", "-static-pie", "-Wl,-z,pack-relative-relocs"], "preinit-static-pie-relr")]:
             binary = tmp / name
             run([os.environ.get("CC", "cc"), *flags, str(early_source), "-o", str(binary)], tmp)
-            original_result = run([str(binary)], tmp)
-            if original_result.stdout != b"PREINIT\nMAIN\n":
+            original_result = subprocess.run([str(binary)], cwd=tmp, capture_output=True, timeout=10)
+            if original_result.returncode != 42 or original_result.stdout != b"PREINIT\nMAIN\n":
                 raise AssertionError(f"preinit fixture did not run as expected: {name}")
-            reject(binary.read_bytes(), name + "-rejected", tmp)
-            reject(without_sections(binary.read_bytes()), "sectionless-" + name + "-rejected", tmp)
+            check_early_binary(tmp, binary)
 
         # A minimal, relocation-free position-independent ET_DYN without a loader.
         # The fixture uses only RIP-relative addressing and syscalls.
@@ -832,6 +1238,11 @@ int main(void) { write(1, "MAIN\\n", 5); return 0; }
         reject(relocated, "pie-relocations", tmp)
 
         test_relr(tmp)
+        static_relr_tmp = tmp / "static-relr-tests"
+        static_relr_tmp.mkdir()
+        test_relr(static_relr_tmp, static=True)
+        test_static_pie(tmp, dynamic_binaries["static-pie"])
+        test_dynamic_callbacks(tmp)
 
 
 if __name__ == "__main__":

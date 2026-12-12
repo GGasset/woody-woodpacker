@@ -114,6 +114,42 @@ _start:
             raise AssertionError(f"valid output lost on stdout error: {executed}")
         print("OK: stdout failure reported, complete executable preserved")
 
+        # Exercise the callback-plan growth and extended-blob allocations too,
+        # not only the old relocation-free input's allocation paths.
+        callback_source = tmp / "callbacks.c"
+        callback_source.write_text('''
+static void early(void) {}
+__attribute__((section(".preinit_array"), used))
+static void (*const callbacks[])(void) = {
+''' + ",".join(["early"] * 40) + '''
+};
+static int implementation(void) { return 42; }
+static int (*resolve(void))(void) { return implementation; }
+int selected(void) __attribute__((ifunc("resolve")));
+int main(void) { return selected(); }
+''')
+        original = tmp / "callbacks"
+        run([*cc, "-fPIE", "-pie", "-Wl,--export-dynamic", str(callback_source), "-o", str(original)])
+        before = original.read_bytes()
+        executed = subprocess.run([str(original)], capture_output=True, timeout=10)
+        if executed.returncode != 42 or executed.stdout or executed.stderr:
+            raise AssertionError(f"invalid callback fault fixture: {executed}")
+        output = tmp / "callbacks-baseline"
+        baseline = pack(output, PROBE="1")
+        if baseline.returncode:
+            raise AssertionError(baseline)
+        executed = subprocess.run([str(output)], capture_output=True, timeout=10)
+        if executed.returncode != 42 or executed.stdout != b"....WOODY....\n" or executed.stderr:
+            raise AssertionError(f"callback fault baseline failed: {executed}")
+        allocations = int(re.search(rb"ALLOCATIONS=(\d+)", baseline.stderr)[1])
+        for at in range(1, allocations + 1):
+            output = tmp / f"callbacks-malloc-{at}"
+            result = pack(output, FAULT="malloc", FAIL_AT=str(at))
+            if (result.returncode != 1 or output.exists() or result.stdout or
+                    b"INJECTED: malloc" not in result.stderr):
+                raise AssertionError(f"unsafe callback allocation failure {at}: {result}")
+        print(f"OK: callback fixture, all {allocations} allocation failures, no output and input intact")
+
 
 if __name__ == "__main__":
     main()

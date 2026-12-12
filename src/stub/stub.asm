@@ -19,6 +19,16 @@ global _start
 
 stub_base:
 _start:
+    call decrypt_once
+    push rax
+    lea rax, [rel stub_base]
+    add rax, [rel entry_delta]
+    mov [rsp - 8], rax
+    pop rax
+    jmp [rsp - 16]
+
+decrypt_once:
+    endbr64
     ; This is a process entry point, not a function call: preserve all GPRs,
     ; in particular the dynamic linker's finalizer pointer in rdx.
     push rax
@@ -36,6 +46,9 @@ _start:
     push r13
     push r14
     push r15
+    pushfq
+    cmp byte [rel decrypted], 0
+    jne .restore_registers
 
     ; write(1, "....WOODY....\n", 14)
     ; syscall ABI: rax=syscall number, rdi/rsi/rdx=arguments.
@@ -77,6 +90,29 @@ _start:
     syscall
     test rax, rax
     js .fatal
+
+    ; Restore ciphertext hidden by temporary in-place entry jumps. Records are
+    ; (address delta, up to nine saved bytes, width byte, six padding bytes).
+    lea rsi, [rel stub_base]
+    add rsi, [rel entry_records_delta]
+    mov rcx, [rel entry_records_count]
+    jrcxz .entries_restored
+.restore_entry:
+    lea rdi, [rel stub_base]
+    add rdi, [rsi]
+    mov eax, [rsi + 8]
+    mov [rdi], eax
+    mov al, [rsi + 12]
+    mov [rdi + 4], al
+    cmp byte [rsi + 17], 9
+    jne .entry_restored
+    mov eax, [rsi + 13]
+    mov [rdi + 5], eax
+.entry_restored:
+    add rsi, 24
+    dec rcx
+    jnz .restore_entry
+.entries_restored:
 
     ; r8 = key, r13d = rounds, r12d = sum.
     lea r8, [rel stub_key]
@@ -196,7 +232,26 @@ _start:
     test rax, rax
     js .fatal
 
+    ; Publish completion only after restoring the selected text to RX. The
+    ; guard lives in our RX blob: make just its page writable, then restore RX.
+    ; Startup gates run on the loader's startup thread before user callbacks.
+    lea rdi, [rel decrypted]
+    and rdi, -0x1000
+    mov esi, 0x1000
+    mov edx, 7
+    mov eax, 10
+    syscall
+    test rax, rax
+    js .fatal
+    mov byte [rel decrypted], 1
+    mov edx, 5
+    mov eax, 10
+    syscall
+    test rax, rax
+    js .fatal
+
 .restore_registers:
+    popfq
     pop r15
     pop r14
     pop r13
@@ -212,13 +267,8 @@ _start:
     pop rcx
     pop rbx
 
-    ; Save the destination below the restored stack, then restore rax too.
-    ; The indirect jump leaves rsp and the original stack contents untouched.
-    lea rax, [rel stub_base]
-    add rax, [rel entry_delta]
-    mov [rsp - 8], rax
     pop rax
-    jmp [rsp - 16]
+    ret
 
 .fatal:
     ; Never transfer control to the original entry after an essential failure.
@@ -240,6 +290,33 @@ enc_len:
     dq 0
 entry_delta:
     dq 0
+entry_records_delta:
+    dq 0
+entry_records_count:
+    dq 0
+decrypted:
+    db 0
+
+    ; Copied once per protected callback. All relative references are internal
+    ; to the template, so copies need only two checked 64-bit delta patches.
+    align 8, db 0x90
+callback_template:
+    endbr64
+    push rax
+    lea rax, [rel callback_template]
+    add rax, [rel callback_gate_delta]
+    call rax
+    lea rax, [rel callback_template]
+    add rax, [rel callback_target_delta]
+    mov [rsp - 8], rax
+    pop rax
+    jmp [rsp - 16]              ; tail jump keeps the loader's return address
+    align 8, db 0x90
+callback_gate_delta:
+    dq 0
+callback_target_delta:
+    dq 0
+callback_template_end:
 
 ; Patch offsets relative to the first byte of stub.bin:
 STUB_KEY_OFFSET        equ stub_key - stub_base

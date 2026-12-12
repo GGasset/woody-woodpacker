@@ -15,6 +15,8 @@ patches = {
     "enc_delta:\n    dq 0": "enc_delta:\n    dq encrypted - stub_base",
     "enc_len:\n    dq 0": "enc_len:\n    dq TEST_LEN",
     "entry_delta:\n    dq 0": "entry_delta:\n    dq destination - stub_base",
+    "callback_gate_delta:\n    dq 0": "callback_gate_delta:\n    dq decrypt_once - callback_template",
+    "callback_target_delta:\n    dq 0": "callback_target_delta:\n    dq destination - callback_template",
 }
 for original, replacement in patches.items():
     if stub.count(original) != 1:
@@ -40,3 +42,11 @@ with tempfile.TemporaryDirectory(prefix="woody-stub-") as tmp:
         if result.stdout != b"....WOODY....\n":
             raise SystemExit(f"unexpected output: {result.stdout!r}")
         print(f"stub entry state: OK (encrypted length {length})")
+        subprocess.run(["nasm", "-f", "elf64", f"-DTEST_LEN={length}", "-DTEST_CALLBACK=1",
+                        "-I", f"{tmp}/", str(root / "tests/stub_entry.asm"),
+                        "-o", str(obj)], check=True)
+        subprocess.run(["ld", str(obj), "-o", str(binary)], check=True)
+        result = subprocess.run([str(binary), "argument"], capture_output=True, timeout=10)
+        if result.returncode or result.stdout != b"....WOODY....\n" or result.stderr:
+            raise SystemExit(f"callback state/idempotence: FAIL: {result}")
+        print("stub callback state: OK (GPRs, rsp, stack, XMM0/XMM15, two calls, one message)")

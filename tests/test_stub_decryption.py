@@ -52,7 +52,8 @@ def main():
                                  # Unmapped ranges with word counts beyond 32 bits.
                                  ("TEST_LENGTH", str(2**34)),
                                  ("TEST_LENGTH", str(2**34 + 8)),
-                                ("DENY_PROT", "7"), ("DENY_PROT", "5"),
+                                 ("DENY_PROT", "7"), ("DENY_PROT", "5"),
+                                 ("DENY_STUB_PROT", "7"), ("DENY_STUB_PROT", "5"),
                                 ("TEST_ADDRESS", "0xfffffffffffffffc"),
                                 ("TEST_ADDRESS", "0xfffffffffffffff0")]:
             result = subprocess.run(
