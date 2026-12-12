@@ -1,4 +1,9 @@
 # Prerequisites
+/resources/
+/src/stub/stub_generated.h
+/src/stub/stub.bin
+/src/stub/stub_linked
+/woody_woodpacker
 *.d
 
 # Object files

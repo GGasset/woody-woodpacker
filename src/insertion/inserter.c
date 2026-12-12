@@ -4,8 +4,13 @@
 #include "fcntl.h"
 #include "elf.h"
 #include "stdio.h"
+#include "stdint.h"
+#include "string.h"
+#include "errno.h"
 
 #include "stub_insertion.h"
+#include "../stub/stub_generated.h"
+#include "../encryption/btea.h"
 
 #ifndef true
 #define true 1
@@ -102,6 +107,7 @@ char *mem_append(char *s, size_t s_len, char *to_append, size_t to_append_len, i
 arr append_aligned_mem(arr s, char *to_append, size_t to_append_len, int free_s, int free_to_append, size_t alignment, size_t *out_content_offset)
 {
 	char *tmp = 0;
+	arr out = {0, 0};
 
 	if (!s.arr || !to_append)
 	{
@@ -121,8 +127,7 @@ arr append_aligned_mem(arr s, char *to_append, size_t to_append_len, int free_s,
 	tmp_len += to_append_len;
 	if (!tmp) goto fail;
 
-	EOF_padding = (alignment - (s.len % alignment)) % alignment;
-	arr out;
+	EOF_padding = (alignment - (tmp_len % alignment)) % alignment;
 	out.arr = mem_append_0s(tmp, tmp_len, EOF_padding, true);
 	tmp = 0;
 	out.len = 0;
@@ -153,37 +158,78 @@ arr read_file(char *path)
 	int fd = open(path, O_RDONLY);
 	if (fd < 0) return out;
 
-	size_t actual_read = 0;
+	ssize_t actual_read = 0;
 	char buff[read_size];
-	for (size_t read_n = 0; (actual_read = read(fd, buff, read_size)) > 0; read_n++)
+	while ((actual_read = read(fd, buff, read_size)) != 0)
 	{
-		out.arr = ft_realloc(out.arr, out.len, out.len + actual_read, 1);
-		if (!out.arr) return out;
-		out.len += actual_read;
-
-		size_t read_start = read_size * read_n;
-		for (size_t i = 0; i < actual_read; i++) ((char *)out.arr)[read_start + i] = buff[i];
-
+		if (actual_read < 0 && errno == EINTR) continue;
+		if (actual_read < 0 || (size_t)actual_read > SIZE_MAX - out.len)
+		{ free(out.arr); out.arr = 0; out.len = 0; break; }
+		size_t old_len = out.len;
+		out.arr = ft_realloc(out.arr, old_len, old_len + (size_t)actual_read, 1);
+		if (!out.arr) { out.len = 0; break; }
+		out.len += (size_t)actual_read;
+		memcpy((char *)out.arr + old_len, buff, (size_t)actual_read);
 	}
 
 	close(fd);
 	return out;
 }
 
+/* Validate every range used by the prototype before following ELF offsets. */
+static int valid_elf64(arr elf, size_t stub_size, size_t stub_entry_offset)
+{
+	Elf64_Ehdr h;
+	Elf64_Phdr p;
+	uint64_t max_end = 0;
+	int loads = 0;
+
+	if (!elf.arr || elf.len < sizeof(h) || !stub_size || stub_entry_offset >= stub_size)
+		return 0;
+	memcpy(&h, elf.arr, sizeof(h));
+	if (memcmp(h.e_ident, ELFMAG, SELFMAG) || h.e_ident[EI_CLASS] != ELFCLASS64 ||
+		h.e_ident[EI_DATA] != ELFDATA2LSB || h.e_ident[EI_VERSION] != EV_CURRENT ||
+		h.e_machine != EM_X86_64 || h.e_version != EV_CURRENT || h.e_type != ET_EXEC ||
+		h.e_ehsize != sizeof(h) || h.e_phentsize != sizeof(p) ||
+		!h.e_phnum || h.e_phnum > 1024 || h.e_phoff % _Alignof(Elf64_Phdr) ||
+		h.e_phoff > elf.len || h.e_phnum > (elf.len - h.e_phoff) / sizeof(p))
+		return 0;
+	for (size_t i = 0; i < h.e_phnum; i++)
+	{
+		memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		if (p.p_offset > elf.len || p.p_filesz > elf.len - p.p_offset ||
+			p.p_vaddr > UINT64_MAX - p.p_memsz) return 0;
+		if (p.p_type == PT_LOAD)
+		{
+			if (p.p_filesz > p.p_memsz || (p.p_align > 1 &&
+				((p.p_align & (p.p_align - 1)) ||
+				 p.p_vaddr % p.p_align != p.p_offset % p.p_align))) return 0;
+			loads++;
+		}
+		if (p.p_vaddr + p.p_memsz > max_end) max_end = p.p_vaddr + p.p_memsz;
+	}
+	size_t table_size = ((size_t)h.e_phnum + 1) * sizeof(p);
+	if (!loads || max_end > UINT64_MAX - 0xfff || elf.len > SIZE_MAX - 0xfff ||
+		stub_size > SIZE_MAX - table_size || table_size + stub_size > SIZE_MAX - 0xfff)
+		return 0;
+	size_t appended_size = table_size + stub_size;
+	if (((elf.len + 0xfff) & ~(size_t)0xfff) > SIZE_MAX - appended_size - 0xfff ||
+		((max_end + 0xfff) & ~(uint64_t)0xfff) > UINT64_MAX - appended_size)
+		return 0;
+	return 1;
+}
+
 // Creates a new program header table at the end
 arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stub_entry_offset, int free_elf)
 {
-	arr ret;
-	ret.arr = elf.arr;
-	ret.len = elf.len;
+	arr ret = {0, 0};
 
 	char *elf64 = elf.arr;
 
-	if (!elf64 || !stub || !stub_size) {free(elf.arr); ret.len = 1; return ret;}
+	if (!stub || !valid_elf64(elf, stub_size, stub_entry_offset))
+	{ if (free_elf) free(elf.arr); return ret; }
 
 	Elf64_Ehdr *hdr = (Elf64_Ehdr*)elf64;
-	if ((hdr->e_ident[0] == "\177ELF"[0] && hdr->e_ident[1] == "\177ELF"[1] && hdr->e_ident[2] == "\177ELF"[2] && hdr->e_ident[3] == "\177ELF"[3]) == 0) {free(elf.arr); ret.len = 4; return ret;}
-	if (hdr->e_ident[EI_CLASS] != 2 || hdr->e_type != ET_EXEC) {free(elf.arr); ret.len = 2; return ret;}
 
 	
 	size_t prev_n_phdrs = hdr->e_phnum;
@@ -198,6 +244,7 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 
 	for (size_t i = 0; i < prev_n_phdrs; i++)
 		new_phdr_table[i] = old_phdr_table[i];
+	memset(&new_phdr_table[prev_n_phdrs], 0, sizeof(Elf64_Phdr));
 
 	// append stub to table
 	char *to_append = mem_append((char*)new_phdr_table, table_size, (char*)stub, stub_size, false, false);
@@ -260,7 +307,6 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 			phdr->p_vaddr = new_vaddr;
 			phdr->p_paddr = new_vaddr;
 
-			printf("%zx\n", phoff);
 			break;
 		}
 		
@@ -272,50 +318,109 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 	return elf;
 }
 
-#include "stdio.h"
+/* Initial integration accepts only a section-backed, static ET_EXEC. */
+static int select_text(arr elf, Elf64_Shdr *text)
+{
+	Elf64_Ehdr h;
+	Elf64_Shdr names, s;
+	Elf64_Phdr p;
+	int found = 0, mapped = 0;
+	memcpy(&h, elf.arr, sizeof(h));
+	if (!h.e_shnum || h.e_shstrndx >= h.e_shnum || h.e_shentsize != sizeof(s) ||
+		h.e_shoff > elf.len || h.e_shnum > (elf.len - h.e_shoff) / sizeof(s)) return 0;
+	memcpy(&names, (char *)elf.arr + h.e_shoff + h.e_shstrndx * sizeof(s), sizeof(names));
+	if (names.sh_type != SHT_STRTAB || names.sh_offset > elf.len ||
+		names.sh_size > elf.len - names.sh_offset) return 0;
+	for (size_t i = 0; i < h.e_shnum; i++)
+	{
+		memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
+		if (s.sh_name >= names.sh_size || !memchr((char *)elf.arr + names.sh_offset + s.sh_name, 0, names.sh_size - s.sh_name)) return 0;
+		if (strcmp((char *)elf.arr + names.sh_offset + s.sh_name, ".text")) continue;
+		if (found++ || s.sh_type != SHT_PROGBITS || (s.sh_flags & (SHF_ALLOC | SHF_EXECINSTR | SHF_WRITE)) != (SHF_ALLOC | SHF_EXECINSTR) ||
+			s.sh_offset > elf.len || s.sh_size > elf.len - s.sh_offset || s.sh_addr > UINT64_MAX - s.sh_size ||
+			(s.sh_size & ~(uint64_t)3) < 8 || (s.sh_size & ~(uint64_t)3) > 131068 ||
+			h.e_entry < s.sh_addr || h.e_entry >= s.sh_addr + s.sh_size) return 0;
+		*text = s;
+	}
+	if (!found || text->sh_addr + text->sh_size > UINT64_MAX - 0xfff) return 0;
+	uint64_t start = text->sh_addr & ~(uint64_t)0xfff;
+	uint64_t end = (text->sh_addr + text->sh_size + 0xfff) & ~(uint64_t)0xfff;
+	for (size_t i = 0; i < h.e_phnum; i++)
+	{
+		memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		if (p.p_type == PT_INTERP || p.p_type == PT_DYNAMIC) return 0;
+		if (p.p_type != PT_LOAD) continue;
+		if (p.p_vaddr > UINT64_MAX - p.p_memsz || p.p_vaddr + p.p_memsz > UINT64_MAX - 0xfff) return 0;
+		uint64_t pstart = p.p_vaddr & ~(uint64_t)0xfff;
+		uint64_t pend = (p.p_vaddr + p.p_memsz + 0xfff) & ~(uint64_t)0xfff;
+		if (start >= pend || pstart >= end) continue;
+		if (p.p_flags != (PF_R | PF_X) || text->sh_addr < p.p_vaddr ||
+			text->sh_size > p.p_filesz || text->sh_addr - p.p_vaddr > p.p_filesz - text->sh_size ||
+			text->sh_offset < p.p_offset || text->sh_offset - p.p_offset != text->sh_addr - p.p_vaddr || mapped++) return 0;
+	}
+	return mapped == 1;
+}
+
+static int random_key(uint32_t key[4])
+{
+	int fd = open("/dev/urandom", O_RDONLY);
+	if (fd < 0) return 0;
+	size_t offset = 0;
+	while (offset < 16)
+	{
+		ssize_t n = read(fd, (char *)key + offset, 16 - offset);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) break;
+		offset += (size_t)n;
+	}
+	if (close(fd) < 0) return 0;
+	return offset == 16;
+}
+
+static int patch_and_encrypt(arr elf, Elf64_Shdr text, uint64_t original_entry, const uint32_t key[4])
+{
+	Elf64_Ehdr *h = elf.arr;
+	Elf64_Phdr *p = (Elf64_Phdr *)((char *)elf.arr + h->e_phoff) + h->e_phnum - 1;
+	uint64_t stub_vaddr = h->e_entry, length = text.sh_size & ~(uint64_t)3;
+	if (stub_vaddr > INT64_MAX || text.sh_addr > INT64_MAX || original_entry > INT64_MAX) return 0;
+	int64_t enc_delta = (int64_t)text.sh_addr - (int64_t)stub_vaddr;
+	int64_t entry_delta = (int64_t)original_entry - (int64_t)stub_vaddr;
+	unsigned char *stub = (unsigned char *)elf.arr + p->p_offset + h->e_phnum * sizeof(Elf64_Phdr);
+	uint32_t *words = malloc(length);
+	if (!words) return 0;
+	memcpy(words, (char *)elf.arr + text.sh_offset, length);
+	btea_encrypt(words, key, (short)(length / 4));
+	memcpy((char *)elf.arr + text.sh_offset, words, length);
+	free(words);
+	memcpy(stub + STUB_KEY_OFFSET, key, 16);
+	memcpy(stub + ENC_DELTA_OFFSET, &enc_delta, 8);
+	memcpy(stub + ENC_LEN_OFFSET, &length, 8);
+	memcpy(stub + ENTRY_DELTA_OFFSET, &entry_delta, 8);
+	return 1;
+}
 
 int main(int argc, char **argv)
 {
-	unsigned char src_stub_bin[] = {
-		0xb8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x35, 0x16, 0x00, 0x00, 0x00,
-		0xbf, 0x01, 0x00, 0x00, 0x00, 0xba, 0x0e, 0x00, 0x00, 0x00, 0x0f, 0x05,
-		0xb8, 0x3c, 0x00, 0x00, 0x00, 0x48, 0x31, 0xff, 0x0f, 0x05, 0x2e, 0x2e,
-		0x2e, 0x2e, 0x57, 0x4f, 0x4f, 0x44, 0x59, 0x2e, 0x2e, 0x2e, 0x2e, 0x0a
-	};
-	unsigned int src_stub_bin_len = 48;
+	uint32_t key[4];
+	Elf64_Shdr text;
 
-	if (argc < 2) { printf("Usage: ./woody-woodpacker {infile} [outfile]\n"); return 0;}
+	if (argc < 2 || argc > 3) { fprintf(stderr, "Usage: ./woody_woodpacker <infile> [outfile]\n"); return 1;}
 
 	arr elf = read_file(argv[1]);
 
-	if (!elf.arr || !elf.len) {printf("Error while reading file.\n"); return 0;}
+	if (!elf.arr || !elf.len) {fprintf(stderr, "Error while reading file.\n"); free(elf.arr); return 1;}
 
-	//elf = insert_stub_elf64(elf, src_stub_stub_bin, src_stub_stub_bin_len, 0, 1);
-	elf = append_stub_elf64(elf, src_stub_bin, src_stub_bin_len, 0, true);
+	if (!valid_elf64(elf, sizeof(stub_blob), 0) || !select_text(elf, &text) || !random_key(key))
+	{ fprintf(stderr, "Unsupported ELF, unsafe code region, or key generation failed.\n"); free(elf.arr); return 1; }
+	uint64_t original_entry = ((Elf64_Ehdr *)elf.arr)->e_entry;
+	elf = append_stub_elf64(elf, (unsigned char *)stub_blob, sizeof(stub_blob), 0, true);
 	if (!elf.arr)
 	{
-		printf("Error while processing and injecting to file. ");
-		switch (elf.len)
-		{
-		case 1:
-			printf("Input was null\n");
-			break;
-		case 2:
-			printf("Not an executable 64 bit elf\n");
-			break;
-		case 3:
-			printf("Malloc error\n");
-			break;
-		case 4:
-			printf("Not an Elf file\n");
-			break;
-		case 0:
-		default:
-			printf("\n");
-			break;
-		}
-		return 0;
+		fprintf(stderr, "Invalid or unsupported ELF, or insertion failed.\n");
+		return 1;
 	}
+	if (!patch_and_encrypt(elf, text, original_entry, key))
+	{ fprintf(stderr, "Could not encrypt or patch stub.\n"); free(elf.arr); return 1; }
 	
 	char *outfile = 0;
 	if (argc < 3)
@@ -324,19 +429,27 @@ int main(int argc, char **argv)
 		outfile = ft_realloc(default_outfile, sizeof(default_outfile), sizeof(default_outfile), 0);
 	}
 	else outfile = ft_realloc(argv[2], ft_strlen(argv[2]) + 1, ft_strlen(argv[2]) + 1, 0);
-	if (!outfile) {printf("Memory error while creating out file path\n"); free(elf.arr); return 0;}
+	if (!outfile) {fprintf(stderr, "Memory error while creating out file path\n"); free(elf.arr); return 1;}
 
 	// Open file with correct permissions
-	int outfd = open(outfile, O_CREAT | O_TRUNC | O_WRONLY, S_IRUSR | S_IXUSR | S_IWUSR | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
-	if (outfd < 0) {printf("Error opening \"%s\"\n", outfile); free(outfile); free(elf.arr); return 0;}
+	int outfd = open(outfile, O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IXUSR | S_IWUSR | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
+	if (outfd < 0) {fprintf(stderr, "Error creating \"%s\": %s\n", outfile, strerror(errno)); free(outfile); free(elf.arr); return 1;}
 
-	printf("Writing to \"%s\"\n", outfile);
-	ssize_t written = write(outfd, elf.arr, elf.len);
-	if (written < 0 || (size_t)written < elf.len) {printf("Error writing to file.\n");}
+	size_t offset = 0;
+	while (offset < elf.len)
+	{
+		ssize_t written = write(outfd, (char *)elf.arr + offset, elf.len - offset);
+		if (written < 0 && errno == EINTR) continue;
+		if (written <= 0) break;
+		offset += (size_t)written;
+	}
 
-	close(outfd);
+	int close_error = close(outfd);
 	free(outfile);
+	if (offset != elf.len || close_error < 0) { fprintf(stderr, "Error writing output; output file may be incomplete.\n"); free(elf.arr); return 1; }
 	free(elf.arr);
-
+	printf("key_value: ");
+	for (size_t i = 0; i < sizeof(key); i++) printf("%02X", ((unsigned char *)key)[i]);
+	printf("\n");
 	return 0;
 }

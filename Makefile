@@ -10,6 +10,7 @@ STUB_ASM = src/stub/stub.asm
 STUB_OBJ = src/stub/stub.o
 STUB_LINKED = src/stub/stub_linked
 STUB_BIN = src/stub/stub.bin
+STUB_HEADER = src/stub/stub_generated.h
 PACKER = woody_woodpacker
 
 # The linked ELF only resolves internal relocations. It is not a runnable test
@@ -23,8 +24,11 @@ $(STUB_LINKED): $(STUB_OBJ)
 $(STUB_BIN): $(STUB_LINKED)
 	$(OBJCOPY) -O binary -j .text $< $@
 
-$(PACKER): src/insertion/inserter.c src/insertion/stub_insertion.h
-	$(CC) $(CFLAGS) src/insertion/inserter.c -o $@
+$(STUB_HEADER): $(STUB_OBJ) src/stub/generate_header.py
+	python3 src/stub/generate_header.py $(STUB_OBJ) $@
+
+$(PACKER): src/insertion/inserter.c src/insertion/stub_insertion.h src/encryption/btea.c src/encryption/btea.h $(STUB_HEADER)
+	$(CC) $(CFLAGS) -DBTEA_LIBRARY_ONLY src/insertion/inserter.c src/encryption/btea.c -o $@
 
 all: $(STUB_BIN) $(PACKER)
 
@@ -38,7 +42,7 @@ test-inserter: $(PACKER)
 	CC="$(CC)" python3 tests/test_inserter.py
 
 clean:
-	rm -f $(STUB_OBJ) $(STUB_LINKED)
+	rm -f $(STUB_OBJ) $(STUB_LINKED) $(STUB_HEADER)
 
 fclean: clean
 	rm -f $(STUB_BIN) woody_woodpacker

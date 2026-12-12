@@ -5,6 +5,49 @@ base de trabajo para #2 y #6, no una descripción de una integración ya
 implementada ni una garantía de compatibilidad con cualquier ELF. Las
 decisiones pueden revisarse si la integración demuestra que son insuficientes.
 
+## Estado y contrato de la primera integración
+
+El inserter conserva el enfoque de añadir al final del archivo una tabla de
+program headers y un segmento `PT_LOAD` RX con la tabla y el stub. Alinea ambos
+a 4096 bytes, actualiza `e_phoff`, `e_phnum`, `e_entry` y, si existe, `PT_PHDR`.
+No desplaza los segmentos originales. Esto aún no demuestra que todos los ELF
+aceptados puedan cargarse: hay que ampliar las validaciones y pruebas.
+
+Actualmente solo acepta ELF64 little-endian x86-64 `ET_EXEC` sin `PT_INTERP`
+ni `PT_DYNAMIC`, con hasta 1024 program headers, y una sección `.text` con
+el entry dentro de un único segmento RX. Se cifra el prefijo múltiplo de cuatro
+de `.text`, se inserta el stub real y se parchean clave, longitud y deltas.
+Los offsets y el blob se generan juntos a partir del mismo objeto sin
+relocaciones. La salida se crea exclusivamente si no existe; no se
+sobrescriben archivos previos. Una escritura fallida puede dejar salida parcial.
+Estas limitaciones describen el código actual, no sustituyen los objetivos de
+integración y compatibilidad descritos a continuación. La compatibilidad con
+estáticos arbitrarios y el rechazo seguro de todos los ELF manipulados aún no
+están demostrados.
+
+### Recorrido actual, paso a paso
+
+1. Se comprueba la cabecera y los rangos de la tabla de segmentos. Se rechazan
+   intérprete y tabla dinámica, y se busca `.text` mediante la tabla de nombres
+   de secciones. Su entry debe estar dentro de ella.
+2. Se comprueba que las páginas de `.text` coinciden con un único `PT_LOAD` RX,
+   sin otros segmentos de carga que compartan dichas páginas. Los últimos 0–3
+   bytes se dejan intactos; el resto debe medir entre 8 y 131068 bytes.
+3. Se leen exactamente 16 bytes de `/dev/urandom`. El inserter añade la nueva
+   tabla y el stub ensamblado en un segmento RX, conservando el entry original.
+4. Se cifra el prefijo en una copia alineada y se escribe en su posición original
+   del archivo. Se parchean la clave y la longitud en bytes. Las direcciones
+   parcheadas son deltas virtuales desde el inicio del stub, no offsets de fichero.
+5. Se crea la salida sin sobrescribir archivos existentes y se muestra la clave.
+   Al ejecutar la salida, el stub imprime el mensaje, cambia las páginas a RWX,
+   descifra, las restaura a RX y salta al entry original.
+
+`src/stub/generate_header.py` obtiene blob y offsets del mismo objeto durante
+`make`; rechaza relocaciones, símbolos ausentes, campos fuera de rango o
+solapados. El límite de 1024 program headers es una restricción de esta etapa,
+no un límite general del formato ELF. No se debe inferir de estas comprobaciones
+que cualquier estático aceptado sea seguro o que todos los ELF válidos funcionen.
+
 ## Alcance y selección de la región
 
 - El objetivo inicial son ejecutables Linux x86-64 ELF64 `ET_EXEC` y PIE

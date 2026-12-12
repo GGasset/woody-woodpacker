@@ -5,20 +5,23 @@ El [contrato inicial de integración](docs/contrato_integracion.md) recoge las
 decisiones y restricciones previstas para conectar cifrado, stub e inserter;
 la integración completa todavía está pendiente.
 
-## Prototipo de inserción
+## Primera integración del empaquetador
 
-`make` también compila `woody_woodpacker`. El prototipo acepta un ELF64
-`ET_EXEC` y crea `woody` por defecto; también admite una ruta de salida como
-segundo argumento. **Todavía no cifra ni ejecuta el programa original**: inserta
-un stub de prueba que imprime el mensaje y termina. Su validación de entradas y
-gestión de errores aún no están completas; no debe utilizarse con archivos que
-no se puedan perder ni con datos no fiables. La salida se sobrescribe si ya
-existe, incluso si apunta al archivo de entrada: usa copias y un directorio de
-pruebas hasta que se implemente una protección adecuada.
+`make` compila `woody_woodpacker`. La primera integración acepta únicamente
+ELF64 x86-64 `ET_EXEC` estáticos con una sección `.text` verificable y crea
+`woody` por defecto; también admite una ruta de salida como segundo argumento.
+Genera y muestra una clave BTEA, cifra `.text` e inserta el stub real, que
+descifra y salta al entry original. **Los ELF dinámicos y PIE todavía se
+rechazan**, por lo que el proyecto no cumple aún el alcance del subject.
+La validación de entradas y gestión de errores no están completas; usa copias
+y un directorio de pruebas. Por precaución, rechaza cualquier ruta de salida que ya
+exista, en lugar de sobrescribirla; una escritura fallida puede dejar un archivo
+parcial que hay que eliminar antes de volver a intentarlo.
 
-`make test-inserter` compila un ejecutable de prueba no PIE en un directorio
-temporal y comprueba que las dos rutas de salida ejecutan el stub de prueba.
-No demuestra la integración del stub real ni el funcionamiento general con ELF.
+`make test-inserter` compila un ejecutable estático no PIE en un directorio
+temporal y comprueba cifrado, stub real, argumentos, salida y código de retorno.
+También prueba algunos ELF inválidos y la protección de archivos existentes.
+No demuestra el funcionamiento general con ELF ni con programas dinámicos o PIE.
 
 ## Estado de entrada del stub
 
@@ -46,8 +49,8 @@ sea correcto. Para probar una versión anterior del stub se puede ejecutar
 
 ## Stub y pruebas de descifrado
 
-`make` genera `src/stub/stub.bin`. El stub necesita que el futuro inserter
-parchee la clave, la longitud y los desplazamientos antes de ejecutarlo.
+`make` genera `src/stub/stub.bin` y los metadatos que permiten al empaquetador
+parchear la clave, la longitud y los desplazamientos antes de ejecutarlo.
 
 Para comprobarlo de forma aislada, desde la raíz:
 
@@ -79,10 +82,10 @@ contenido antes y después del descifrado. Requieren que seccomp esté permitido
 y que `/proc/self/maps` sea accesible.
 
 El stub presupone páginas de 4096 bytes y restaura siempre RX, no consulta los
-permisos originales. El futuro inserter debe validar que todas las páginas
-afectadas pueden restaurarse íntegramente a RX, además de verificar rangos,
-direcciones y solapamientos; de lo contrario debe rechazar el ELF. Este diseño
-se basa en el contrato inicial de la PR #9 y está pendiente de integración.
+permisos originales. El inserter debe validar que todas las páginas afectadas
+pueden restaurarse íntegramente a RX, además de verificar rangos, direcciones y
+solapamientos; de lo contrario debe rechazar el ELF. La primera integración
+implementa comprobaciones conservadoras, pero aún no demuestra todos los casos.
 
 ## Knowledge required
 ### ELF64 binaries structure

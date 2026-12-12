@@ -12,7 +12,7 @@ void btea_encrypt(uint32_t *v, const uint32_t key[4], short n)
 	do {
 	  sum += DELTA;
 	  e = (sum >> 2) & 3;
-	  for (p=0; p<n-1; p++) {
+	  for (p=0; p<(unsigned)(n-1); p++) {
 		y = v[p+1]; 
 		z = v[p] += MX;
 	  }
@@ -41,6 +41,7 @@ void btea_decrypt(uint32_t *v, const uint32_t key[4], short n)
 	} while (--rounds);
 }
 
+#ifndef BTEA_LIBRARY_ONLY
 #include "errno.h"
 #include "stdlib.h"
 #include "stdio.h"
@@ -111,3 +112,4 @@ int main()
 	print_big(random_bytes, n_bytes, file_fd);
 	close(file_fd);
 }
+#endif
