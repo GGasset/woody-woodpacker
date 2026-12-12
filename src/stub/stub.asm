@@ -54,8 +54,6 @@ _start:
     mov r14, [rel enc_len]
     cmp r14, 8
     jb .fatal
-    cmp r14, 131068
-    ja .fatal
     test r14, 3
     jnz .fatal
     shr r14, 2
@@ -85,8 +83,8 @@ _start:
 
     ; rounds = 6 + 52 / n
     mov eax, 52
-    xor edx, edx                 ; dividend is edx:eax
-    div r14d
+    xor edx, edx                 ; dividend is rdx:rax, n is a 64-bit count
+    div r14
     add eax, 6
     mov r13d, eax
 
