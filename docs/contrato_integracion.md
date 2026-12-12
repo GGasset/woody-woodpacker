@@ -19,7 +19,8 @@ el entry dentro de un único segmento RX. Se cifra el prefijo múltiplo de cuatr
 de `.text`, se inserta el stub real y se parchean clave, longitud y deltas.
 Los offsets y el blob se generan juntos a partir del mismo objeto sin
 relocaciones. La salida se crea exclusivamente si no existe; no se
-sobrescriben archivos previos. Una escritura fallida puede dejar salida parcial.
+sobrescriben archivos previos. Si falla la escritura o el cierre se intenta borrar
+la salida creada; si tampoco se puede borrar, se informa explícitamente de su ruta.
 Estas limitaciones describen el código actual, no sustituyen los objetivos de
 integración y compatibilidad descritos a continuación. La compatibilidad con
 estáticos arbitrarios, cargadores alternativos y el rechazo seguro de todos los
@@ -43,6 +44,9 @@ al código cifrado del ejecutable antes del entry quedan fuera del soporte.
    del archivo. Se parchean la clave y la longitud en bytes. Las direcciones
    parcheadas son deltas virtuales desde el inicio del stub, no offsets de fichero.
 5. Se crea la salida sin sobrescribir archivos existentes y se muestra la clave.
+   Si falla la escritura o el cierre, se intenta eliminar la salida creada;
+   un fallo de limpieza se informa con la ruta que puede estar incompleta.
+   Si solo falla mostrar la clave, se devuelve error conservando la salida completa.
    Al ejecutar la salida, el stub imprime el mensaje, cambia las páginas a RWX,
    descifra, las restaura a RX y salta al entry original.
 

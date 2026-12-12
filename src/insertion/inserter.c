@@ -7,10 +7,12 @@
 #include "stdint.h"
 #include "string.h"
 #include "errno.h"
+#include <sys/syscall.h>
 
 #include "stub_insertion.h"
 #include "../stub/stub_generated.h"
 #include "../encryption/btea.h"
+#include "../libft/libft.h"
 
 #ifndef true
 #define true 1
@@ -176,10 +178,12 @@ arr read_file(char *path)
 			if (!out.arr) { out.len = 0; break; }
 		}
 		out.len += (size_t)actual_read;
-		memcpy((char *)out.arr + old_len, buff, (size_t)actual_read);
+		ft_memcpy((char *)out.arr + old_len, buff, (size_t)actual_read);
 	}
 
-	close(fd);
+	/* On Linux a failed close must not be retried: the fd is already released. */
+	if (close(fd) < 0)
+	{ free(out.arr); out.arr = 0; out.len = 0; }
 	return out;
 }
 
@@ -193,8 +197,8 @@ static int valid_elf64(arr elf, size_t stub_size, size_t stub_entry_offset)
 
 	if (!elf.arr || elf.len < sizeof(h) || !stub_size || stub_entry_offset >= stub_size)
 		return 0;
-	memcpy(&h, elf.arr, sizeof(h));
-	if (memcmp(h.e_ident, ELFMAG, SELFMAG) || h.e_ident[EI_CLASS] != ELFCLASS64 ||
+	ft_memcpy(&h, elf.arr, sizeof(h));
+	if (ft_memcmp(h.e_ident, ELFMAG, SELFMAG) || h.e_ident[EI_CLASS] != ELFCLASS64 ||
 		h.e_ident[EI_DATA] != ELFDATA2LSB || h.e_ident[EI_VERSION] != EV_CURRENT ||
 		h.e_machine != EM_X86_64 || h.e_version != EV_CURRENT ||
 		(h.e_type != ET_EXEC && h.e_type != ET_DYN) ||
@@ -204,7 +208,7 @@ static int valid_elf64(arr elf, size_t stub_size, size_t stub_entry_offset)
 		return 0;
 	for (size_t i = 0; i < h.e_phnum; i++)
 	{
-		memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
 		if (p.p_offset > elf.len || p.p_filesz > elf.len - p.p_offset ||
 			p.p_vaddr > UINT64_MAX - p.p_memsz) return 0;
 		if (p.p_type == PT_LOAD)
@@ -219,7 +223,7 @@ static int valid_elf64(arr elf, size_t stub_size, size_t stub_entry_offset)
 			for (size_t j = 0; j < i; j++)
 			{
 				Elf64_Phdr q;
-				memcpy(&q, (char *)elf.arr + h.e_phoff + j * sizeof(q), sizeof(q));
+				ft_memcpy(&q, (char *)elf.arr + h.e_phoff + j * sizeof(q), sizeof(q));
 				if (q.p_type != PT_LOAD) continue;
 				if (q.p_vaddr > p.p_vaddr || (q.p_memsz && p.p_memsz &&
 					(p.p_vaddr & ~(uint64_t)0xfff) < ((q.p_vaddr + q.p_memsz + 0xfff) & ~(uint64_t)0xfff))) return 0;
@@ -266,7 +270,7 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 
 	for (size_t i = 0; i < prev_n_phdrs; i++)
 		new_phdr_table[i] = old_phdr_table[i];
-	memset(&new_phdr_table[prev_n_phdrs], 0, sizeof(Elf64_Phdr));
+	ft_memset(&new_phdr_table[prev_n_phdrs], 0, sizeof(Elf64_Phdr));
 
 	// append stub to table
 	char *to_append = mem_append((char*)new_phdr_table, table_size, (char*)stub, stub_size, false, false);
@@ -348,17 +352,17 @@ static int select_text(arr elf, Elf64_Shdr *text)
 	Elf64_Shdr names, s;
 	Elf64_Phdr p;
 	int found = 0, mapped = 0;
-	memcpy(&h, elf.arr, sizeof(h));
+	ft_memcpy(&h, elf.arr, sizeof(h));
 	if (!h.e_shnum || h.e_shstrndx >= h.e_shnum || h.e_shentsize != sizeof(s) ||
 		h.e_shoff > elf.len || h.e_shnum > (elf.len - h.e_shoff) / sizeof(s)) return 0;
-	memcpy(&names, (char *)elf.arr + h.e_shoff + h.e_shstrndx * sizeof(s), sizeof(names));
+	ft_memcpy(&names, (char *)elf.arr + h.e_shoff + h.e_shstrndx * sizeof(s), sizeof(names));
 	if (names.sh_type != SHT_STRTAB || names.sh_offset > elf.len ||
 		names.sh_size > elf.len - names.sh_offset) return 0;
 	for (size_t i = 0; i < h.e_shnum; i++)
 	{
-		memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
-		if (s.sh_name >= names.sh_size || !memchr((char *)elf.arr + names.sh_offset + s.sh_name, 0, names.sh_size - s.sh_name)) return 0;
-		if (strcmp((char *)elf.arr + names.sh_offset + s.sh_name, ".text")) continue;
+		ft_memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
+		if (s.sh_name >= names.sh_size || !ft_memchr((char *)elf.arr + names.sh_offset + s.sh_name, 0, names.sh_size - s.sh_name)) return 0;
+		if (ft_strcmp((char *)elf.arr + names.sh_offset + s.sh_name, ".text")) continue;
 		if (found++ || s.sh_type != SHT_PROGBITS || (s.sh_flags & (SHF_ALLOC | SHF_EXECINSTR | SHF_WRITE)) != (SHF_ALLOC | SHF_EXECINSTR) ||
 			s.sh_offset > elf.len || s.sh_size > elf.len - s.sh_offset || s.sh_addr > UINT64_MAX - s.sh_size ||
 			(s.sh_size & ~(uint64_t)3) < 8 ||
@@ -375,7 +379,7 @@ static int select_text(arr elf, Elf64_Shdr *text)
 	uint64_t end = (text->sh_addr + text->sh_size + 0xfff) & ~(uint64_t)0xfff;
 	for (size_t i = 0; i < h.e_phnum; i++)
 	{
-		memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
 		if (p.p_type != PT_LOAD) continue;
 		/* Do not encrypt a file range exposed by another virtual mapping. */
 		if (p.p_offset < text->sh_offset + text->sh_size &&
@@ -401,11 +405,11 @@ static int metadata_offset(arr elf, uint64_t addr, uint64_t size,
 	Elf64_Ehdr h;
 	Elf64_Phdr p;
 	int found = 0;
-	memcpy(&h, elf.arr, sizeof(h));
+	ft_memcpy(&h, elf.arr, sizeof(h));
 	if (!size || addr > UINT64_MAX - size) return 0;
 	for (size_t i = 0; i < h.e_phnum; i++)
 	{
-		memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
 		if (p.p_type != PT_LOAD || addr < p.p_vaddr || size > p.p_filesz ||
 			addr - p.p_vaddr > p.p_filesz - size) continue;
 		uint64_t off = p.p_offset + addr - p.p_vaddr;
@@ -421,11 +425,11 @@ static int writable_target(arr elf, uint64_t addr, uint64_t size)
 	Elf64_Ehdr h;
 	Elf64_Phdr p;
 	int found = 0;
-	memcpy(&h, elf.arr, sizeof(h));
+	ft_memcpy(&h, elf.arr, sizeof(h));
 	if (!size || addr > UINT64_MAX - size) return 0;
 	for (size_t i = 0; i < h.e_phnum; i++)
 	{
-		memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
 		if (p.p_type != PT_LOAD || addr < p.p_vaddr || size > p.p_memsz ||
 			addr - p.p_vaddr > p.p_memsz - size) continue;
 		if (!(p.p_flags & PF_W) || (p.p_flags & PF_X) || found++) return 0;
@@ -445,12 +449,12 @@ static int safe_rela(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size,
 		Elf64_Rela r;
 		Elf64_Sym symbol;
 		uint64_t width = 8;
-		memcpy(&r, (char *)elf.arr + off + i, sizeof(r));
+		ft_memcpy(&r, (char *)elf.arr + off + i, sizeof(r));
 		uint32_t type = ELF64_R_TYPE(r.r_info);
 		uint32_t index = ELF64_R_SYM(r.r_info);
 		if (i / sizeof(r) < relative_count && type != R_X86_64_RELATIVE) return 0;
 		if (index >= symbols.sh_size / sizeof(symbol)) return 0;
-		memcpy(&symbol, (char *)elf.arr + symbols.sh_offset + index * sizeof(symbol), sizeof(symbol));
+		ft_memcpy(&symbol, (char *)elf.arr + symbols.sh_offset + index * sizeof(symbol), sizeof(symbol));
 		if (type == R_X86_64_NONE) continue;
 		if (plt && type != R_X86_64_JUMP_SLOT && type != R_X86_64_TLSDESC) return 0;
 		switch (type)
@@ -489,10 +493,10 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 	uint64_t syment = 0, relaent = 0, pltrel = 0, off;
 	uint64_t relative_count = 0, straddr = 0, strsize = 0, stroff = 0;
 	uint64_t initaddr = 0, initsz = 0, finiaddr = 0, finisz = 0;
-	memcpy(&h, elf.arr, sizeof(h));
+	ft_memcpy(&h, elf.arr, sizeof(h));
 	for (size_t i = 0; i < h.e_phnum; i++)
 	{
-		memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
 		if (p.p_type == PT_PHDR)
 		{
 			if (phdrs++ || p.p_offset != h.e_phoff || p.p_filesz != h.e_phnum * sizeof(p) ||
@@ -502,7 +506,7 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 		{
 			if (interps++ || p.p_filesz < 2 || ((char *)elf.arr)[p.p_offset] != '/' ||
 				((char *)elf.arr)[p.p_offset + p.p_filesz - 1] ||
-				memchr((char *)elf.arr + p.p_offset, 0, p.p_filesz - 1)) return 0;
+				ft_memchr((char *)elf.arr + p.p_offset, 0, p.p_filesz - 1)) return 0;
 		}
 		if (p.p_type == PT_DYNAMIC) { dynamic = p; dynamics++; }
 		if (p.p_type != PT_LOAD && p.p_type != PT_PHDR && p.p_filesz &&
@@ -514,7 +518,7 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 		if (dynamics) return 0;
 		for (size_t i = 0; i < h.e_shnum; i++)
 		{
-			memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
+			ft_memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
 			if (h.e_type == ET_DYN && (s.sh_type == SHT_REL || s.sh_type == SHT_RELA ||
 				s.sh_type == SHT_RELR)) return 0;
 		}
@@ -529,7 +533,7 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 	 * Dynamic pointers below must match a corresponding allocated section. */
 	for (size_t i = 0; i < h.e_shnum; i++)
 	{
-		memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
+		ft_memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
 		if (!(s.sh_flags & SHF_ALLOC) || !s.sh_size) continue;
 		if (s.sh_addr > UINT64_MAX - s.sh_size) return 0;
 		if (s.sh_addr == text.sh_addr && s.sh_offset == text.sh_offset &&
@@ -545,7 +549,7 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 			for (uint64_t j = 0; j < s.sh_size; j += sizeof(Elf64_Sym))
 			{
 				Elf64_Sym sym;
-				memcpy(&sym, (char *)elf.arr + s.sh_offset + j, sizeof(sym));
+				ft_memcpy(&sym, (char *)elf.arr + s.sh_offset + j, sizeof(sym));
 				if (ELF64_ST_TYPE(sym.st_info) == STT_GNU_IFUNC && sym.st_shndx != SHN_UNDEF) return 0;
 			}
 		}
@@ -553,13 +557,13 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 	for (uint64_t i = 0; i < dynamic.p_filesz; i += sizeof(Elf64_Dyn))
 	{
 		Elf64_Dyn d;
-		memcpy(&d, (char *)elf.arr + dynamic.p_offset + i, sizeof(d));
+		ft_memcpy(&d, (char *)elf.arr + dynamic.p_offset + i, sizeof(d));
 		if (d.d_tag == DT_NULL) { terminated = 1; break; }
 		/* Duplicate tags except DT_NEEDED are ambiguous; fail closed. */
 		for (uint64_t j = 0; j < i && d.d_tag != DT_NEEDED; j += sizeof(d))
 		{
 			Elf64_Dyn prev;
-			memcpy(&prev, (char *)elf.arr + dynamic.p_offset + j, sizeof(prev));
+			ft_memcpy(&prev, (char *)elf.arr + dynamic.p_offset + j, sizeof(prev));
 			if (prev.d_tag == d.d_tag) return 0;
 		}
 		switch (d.d_tag)
@@ -598,7 +602,7 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 			int matched = 0;
 			for (size_t j = 0; j < h.e_shnum; j++)
 			{
-				memcpy(&s, (char *)elf.arr + h.e_shoff + j * sizeof(s), sizeof(s));
+				ft_memcpy(&s, (char *)elf.arr + h.e_shoff + j * sizeof(s), sizeof(s));
 				if ((s.sh_flags & SHF_ALLOC) && s.sh_type != SHT_NOBITS && s.sh_size &&
 					d.d_un.d_ptr == s.sh_addr && s.sh_addr != text.sh_addr) matched = 1;
 			}
@@ -616,16 +620,16 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 	for (uint64_t i = 0; i < symbols.sh_size; i += sizeof(Elf64_Sym))
 	{
 		Elf64_Sym sym;
-		memcpy(&sym, (char *)elf.arr + symbols.sh_offset + i, sizeof(sym));
-		if (sym.st_name >= strsize || !memchr((char *)elf.arr + stroff + sym.st_name, 0, strsize - sym.st_name)) return 0;
+		ft_memcpy(&sym, (char *)elf.arr + symbols.sh_offset + i, sizeof(sym));
+		if (sym.st_name >= strsize || !ft_memchr((char *)elf.arr + stroff + sym.st_name, 0, strsize - sym.st_name)) return 0;
 	}
 	for (uint64_t i = 0; i < dynamic.p_filesz; i += sizeof(Elf64_Dyn))
 	{
 		Elf64_Dyn d;
-		memcpy(&d, (char *)elf.arr + dynamic.p_offset + i, sizeof(d));
+		ft_memcpy(&d, (char *)elf.arr + dynamic.p_offset + i, sizeof(d));
 		if (d.d_tag == DT_NULL) break;
 		if ((d.d_tag == DT_NEEDED || d.d_tag == DT_SONAME || d.d_tag == DT_RPATH || d.d_tag == DT_RUNPATH) &&
-			(d.d_un.d_val >= strsize || !memchr((char *)elf.arr + stroff + d.d_un.d_val, 0, strsize - d.d_un.d_val))) return 0;
+			(d.d_un.d_val >= strsize || !ft_memchr((char *)elf.arr + stroff + d.d_un.d_val, 0, strsize - d.d_un.d_val))) return 0;
 	}
 	return symbols.sh_size && symaddr == symbols.sh_addr &&
 		syment == sizeof(Elf64_Sym) && (!relasz || relaent == sizeof(Elf64_Rela)) &&
@@ -661,21 +665,21 @@ static int patch_and_encrypt(arr elf, Elf64_Shdr text, uint64_t original_entry, 
 	unsigned char *stub = (unsigned char *)elf.arr + p->p_offset + h->e_phnum * sizeof(Elf64_Phdr);
 	uint32_t *words = malloc(length);
 	if (!words) return 0;
-	memcpy(words, (char *)elf.arr + text.sh_offset, length);
+	ft_memcpy(words, (char *)elf.arr + text.sh_offset, length);
 	btea_encrypt(words, key, length / sizeof(*words));
-	memcpy((char *)elf.arr + text.sh_offset, words, length);
+	ft_memcpy((char *)elf.arr + text.sh_offset, words, length);
 	free(words);
-	memcpy(stub + STUB_KEY_OFFSET, key, 16);
-	memcpy(stub + ENC_DELTA_OFFSET, &enc_delta, 8);
-	memcpy(stub + ENC_LEN_OFFSET, &length, 8);
-	memcpy(stub + ENTRY_DELTA_OFFSET, &entry_delta, 8);
+	ft_memcpy(stub + STUB_KEY_OFFSET, key, 16);
+	ft_memcpy(stub + ENC_DELTA_OFFSET, &enc_delta, 8);
+	ft_memcpy(stub + ENC_LEN_OFFSET, &length, 8);
+	ft_memcpy(stub + ENTRY_DELTA_OFFSET, &entry_delta, 8);
 	return 1;
 }
 
 int main(int argc, char **argv)
 {
 	uint32_t key[4];
-	Elf64_Shdr text;
+	Elf64_Shdr text = {0};
 
 	if (argc < 2 || argc > 3) { fprintf(stderr, "Usage: ./woody_woodpacker <infile> [outfile]\n"); return 1;}
 
@@ -715,20 +719,41 @@ int main(int argc, char **argv)
 	if (outfd < 0) {fprintf(stderr, "Error creating \"%s\": %s\n", outfile, strerror(errno)); free(outfile); free(elf.arr); return 1;}
 
 	size_t offset = 0;
+	int write_error = 0;
 	while (offset < elf.len)
 	{
 		ssize_t written = write(outfd, (char *)elf.arr + offset, elf.len - offset);
 		if (written < 0 && errno == EINTR) continue;
-		if (written <= 0) break;
+		if (written <= 0) { write_error = written < 0 ? errno : EIO; break; }
 		offset += (size_t)written;
 	}
 
 	int close_error = close(outfd);
+	if (!write_error && close_error < 0) write_error = errno;
+	if (write_error)
+	{
+		fprintf(stderr, "Error writing output: %s\n", strerror(write_error));
+		/* Cleanup runs only after a successful O_EXCL creation, never on open failure.
+		 * This assumes no concurrent path replacement in the output directory.
+		 * syscall is explicitly permitted by the subject, unlike libc unlink. */
+		if (syscall(SYS_unlink, outfile) < 0)
+			fprintf(stderr, "Could not remove incomplete output \"%s\": %s\n", outfile, strerror(errno));
+		free(outfile);
+		free(elf.arr);
+		return 1;
+	}
 	free(outfile);
-	if (offset != elf.len || close_error < 0) { fprintf(stderr, "Error writing output; output file may be incomplete.\n"); free(elf.arr); return 1; }
 	free(elf.arr);
-	printf("key_value: ");
-	for (size_t i = 0; i < sizeof(key); i++) printf("%02X", ((unsigned char *)key)[i]);
-	printf("\n");
+	int key_error = printf("key_value: ") < 0;
+	for (size_t i = 0; i < sizeof(key) && !key_error; i++)
+		key_error = printf("%02X", ((unsigned char *)key)[i]) < 0;
+	if (!key_error) key_error = printf("\n") < 0;
+	if (fflush(stdout) < 0) key_error = 1;
+	if (key_error)
+	{
+		/* The complete executable is valid; only key reporting failed. */
+		fprintf(stderr, "Could not display encryption key; output file is complete.\n");
+		return 1;
+	}
 	return 0;
 }

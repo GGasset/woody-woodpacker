@@ -1,9 +1,10 @@
 # woody-woodpacker
 Create a simple virus that infects and encrypts ELF64 binaries using C
 
-El [contrato inicial de integración](docs/contrato_integracion.md) recoge las
-decisiones y restricciones previstas para conectar cifrado, stub e inserter;
-la integración completa todavía está pendiente.
+El [contrato de integración](docs/contrato_integracion.md) recoge las
+decisiones, la implementación y las restricciones para conectar cifrado, stub
+e inserter. La integración funciona en el subconjunto descrito a continuación;
+no implica que el mandatory completo esté terminado.
 
 La [revisión frente al mandatory](docs/revision_mandatory.md) recoge la evidencia
 actual, las restricciones y los pendientes antes de dar la entrega por completa.
@@ -29,8 +30,9 @@ probado y no invocar código cifrado del ejecutable antes de su entry; no se
 analizan dependencias, `LD_PRELOAD` ni cargadores alternativos.
 La validación de entradas y gestión de errores no están completas; usa copias
 y un directorio de pruebas. Por precaución, rechaza cualquier ruta de salida que ya
-exista, en lugar de sobrescribirla; una escritura fallida puede dejar un archivo
-parcial que hay que eliminar antes de volver a intentarlo.
+exista, en lugar de sobrescribirla. Si falla la escritura o el cierre, intenta
+eliminar la salida creada; si tampoco puede borrarla, informa de la ruta parcial.
+Un fallo al mostrar la clave devuelve error, pero conserva el ejecutable completo.
 
 `make test-inserter` compila ejecutables estáticos, dinámicos no PIE y PIE en un
 directorio temporal. Comprueba cifrado, stub real, argumentos, entorno, TLS,
@@ -39,6 +41,25 @@ compartida y código de retorno, con enlace perezoso e inmediato. También prueb
 el `ET_DYN` mínimo, rechazo de `preinit` e IFUNC reales, tablas dinámicas manipuladas,
 relocaciones inseguras y protección de archivos existentes. No es un verificador
 exhaustivo del formato ELF ni demuestra compatibilidad con cualquier biblioteca.
+
+`make test-errors` inyecta fallos de apertura, lectura, escritura, cierre y cada
+reserva de memoria del fixture en una compilación de pruebas del empaquetador.
+Comprueba limpieza de salidas parciales, errores de `/dev/urandom`, protección
+de archivos existentes y recuperación de `EINTR` y operaciones cortas. También
+prueba el fallo de stdout con `/dev/full`. Los hooks no se compilan en producción.
+Para repetir con detección de errores de memoria y comportamiento indefinido:
+
+```bash
+make test-errors FAULT_CFLAGS='-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g'
+```
+
+`make test` ejecuta todas las suites. Incluye `test-libft`, que contrasta los
+auxiliares propios de memoria y cadenas con libc y páginas de guarda, y
+`test-symbols`, que comprueba las funciones externas del empaquetador y sus
+objetos con `-O0`, `-O2` y `-O3`. La [auditoría de funciones](docs/auditoria_funciones.md)
+documenta la lista del subject, los símbolos del runtime y las variantes
+fortificadas. La compilación de producción usa `-fno-builtin` para evitar
+sustituciones de impresión por funciones no autorizadas.
 
 ## Estado de entrada del stub
 
@@ -50,7 +71,7 @@ alineación con los que fue invocado. Utiliza espacio por debajo de `rsp`
 para guardar registros y la dirección de salto; no preserva su contenido previo.
 
 No preserva los flags ni el estado de registros SIMD/FPU. Además, la prueba es
-aislada: no demuestra todavía la integración con el empaquetador. Los errores
+aislada: por sí sola no demuestra la integración con el empaquetador. Los errores
 de `write` se ignoran y no se restauran permisos originales distintos de RX.
 Como los cambios en el stub modifican sus offsets,
 la integración debe obtener de nuevo los offsets de los datos parcheables.

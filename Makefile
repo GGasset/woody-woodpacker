@@ -12,6 +12,10 @@ STUB_LINKED = src/stub/stub_linked
 STUB_BIN = src/stub/stub.bin
 STUB_HEADER = src/stub/stub_generated.h
 PACKER = woody_woodpacker
+PACKER_SRC = src/insertion/inserter.c src/encryption/btea.c src/libft/memory.c
+PACKER_HEADERS = src/insertion/stub_insertion.h src/encryption/btea.h src/libft/libft.h $(STUB_HEADER)
+# Keep printf-family calls from being rewritten into non-authorized libc calls.
+PACKER_FLAGS = -fno-builtin -DBTEA_LIBRARY_ONLY
 
 # The linked ELF only resolves internal relocations. It is not a runnable test
 # binary because the final stub needs its placeholders patched by the packer.
@@ -27,8 +31,8 @@ $(STUB_BIN): $(STUB_LINKED)
 $(STUB_HEADER): $(STUB_OBJ) src/stub/generate_header.py
 	python3 src/stub/generate_header.py $(STUB_OBJ) $@
 
-$(PACKER): src/insertion/inserter.c src/insertion/stub_insertion.h src/encryption/btea.c src/encryption/btea.h $(STUB_HEADER)
-	$(CC) $(CFLAGS) -DBTEA_LIBRARY_ONLY src/insertion/inserter.c src/encryption/btea.c -o $@
+$(PACKER): $(PACKER_SRC) $(PACKER_HEADERS) Makefile
+	$(CC) $(CFLAGS) $(PACKER_FLAGS) $(PACKER_SRC) -o $@
 
 all: $(STUB_BIN) $(PACKER)
 
@@ -41,12 +45,25 @@ test-stub-entry:
 test-inserter: $(PACKER)
 	CC="$(CC)" python3 tests/test_inserter.py
 
+test-errors: $(STUB_HEADER)
+	CC="$(CC)" python3 tests/test_inserter_errors.py
+
+test-libft:
+	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_libft.py
+
+test-symbols: $(PACKER)
+	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_symbols.py
+
+test: test-inserter test-stub test-stub-entry test-errors test-libft test-symbols
+
 clean:
 	rm -f $(STUB_OBJ) $(STUB_LINKED) $(STUB_HEADER)
 
 fclean: clean
 	rm -f $(STUB_BIN) woody_woodpacker
 
-re: fclean all
+re:
+	$(MAKE) fclean
+	$(MAKE) all
 
-.PHONY: all clean fclean re test-stub test-stub-entry test-inserter
+.PHONY: all clean fclean re test test-stub test-stub-entry test-inserter test-errors test-libft test-symbols
