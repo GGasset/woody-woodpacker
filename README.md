@@ -13,17 +13,18 @@ actual, las restricciones y los pendientes antes de dar la entrega por completa.
 
 `make` compila `woody_woodpacker`. La integración acepta ELF64 x86-64
 `ET_EXEC` estáticos y ejecutables dinámicos no PIE y PIE (`ET_DYN`),
-con una sección `.text` verificable, y crea
+con una región cifrable verificable, y crea
 `woody` por defecto; también admite una ruta de salida como segundo argumento.
-Genera y muestra una clave BTEA, cifra `.text` e inserta el stub real, que
+Genera y muestra una clave BTEA, cifra la región elegida e inserta el stub real, que
 descifra y salta al entry original. Para los dinámicos valida la tabla dinámica,
-los símbolos y las relocaciones RELA admitidas antes de cifrar. Rechaza
-`preinit`, IFUNC definidos en el ejecutable, `IRELATIVE`, `TEXTREL`, REL/RELR,
+los símbolos y las relocaciones RELA/RELR admitidas antes de cifrar. Rechaza
+`preinit`, IFUNC definidos en el ejecutable, `IRELATIVE`, `TEXTREL`, REL,
 destinos de relocación no escribibles y metadatos o funciones dinámicas no
-admitidos. Se requiere un `PT_PHDR` existente para reubicar la tabla de segmentos.
+admitidos. Al reubicar la tabla de segmentos, actualiza `PT_PHDR` si existe o
+crea una entrada nueva antes de las cargas si falta, sin reutilizar otros segmentos.
 También conserva el caso mínimo `ET_DYN` sin intérprete ni tabla dinámica.
-No se garantiza compatibilidad con cualquier ELF: `.text` debe tener al menos 8
-bytes cifrables, estar respaldada por secciones y ocupar páginas RX sin
+No se garantiza compatibilidad con cualquier ELF: la región debe tener al menos 8
+bytes cifrables, estar respaldada por archivo y ocupar páginas RX sin
 solapamientos con otros segmentos. Los estáticos PIE con tabla dinámica siguen
 rechazándose. Las bibliotecas y el intérprete deben ser compatibles con el ABI
 probado y no invocar código cifrado del ejecutable antes de su entry; no se
@@ -60,6 +61,14 @@ objetos con `-O0`, `-O2` y `-O3`. La [auditoría de funciones](docs/auditoria_fu
 documenta la lista del subject, los símbolos del runtime y las variantes
 fortificadas. La compilación de producción usa `-fno-builtin` para evitar
 sustituciones de impresión por funciones no autorizadas.
+
+`make probe-compatibility` genera ELF de control y variantes sin secciones,
+sin `PT_PHDR`, con RELR y PIE estático. Primero exige que cada original funcione
+en el host; después informa `SUPPORTED` o `GAP` y verifica el comportamiento de
+las salidas aceptadas. No forma parte de `make test`: un `GAP` es una carencia
+del mandatory, aunque el diagnóstico termine con código 0. Requiere soporte del
+compilador/enlazador y del runtime para estos fixtures; un fallo al construirlos
+o ejecutar el original es un error del diagnóstico, no un rechazo del packer.
 
 ## Estado de entrada del stub
 
@@ -126,6 +135,25 @@ permisos originales. El inserter debe validar que todas las páginas afectadas
 pueden restaurarse íntegramente a RX, además de verificar rangos, direcciones y
 solapamientos; de lo contrario debe rechazar el ELF. La primera integración
 implementa comprobaciones conservadoras, pero aún no demuestra todos los casos.
+
+El soporte RELR dinámico exige las tres etiquetas coherentes, entradas de 8
+bytes y una tabla respaldada por una carga legible no escribible. Si hay
+secciones, además exige una sección `SHT_RELR` coherente.
+Decodifica direcciones y bitmaps comprobando cada destino completo en una carga
+escribible no ejecutable. El intérprete aplica las relocaciones; el packer no
+reescribe esa tabla. `test-inserter` cubre PIE lazy/now, 200 punteros reubicados,
+bitmaps consecutivos, bit 63 y metadatos/destinos malformados. Se mantiene la
+validación de las secciones si están presentes; PIE estático sigue fuera del soporte.
+
+Sin tabla de secciones, se seleccionan bytes desde el entry en una carga RX
+hasta su fin en archivo, recortando antes de `DT_INIT`/`DT_FINI` si aparecen
+después del entry. El prefijo anterior al entry y la cola no cifrada se conservan.
+Se validan los metadatos dinámicos por segmentos y etiquetas, sin recuperar
+secciones borradas: hashes SysV/GNU para símbolos, strings, versiones y
+relocaciones. Un hash GNU vacío sin SysV solo se admite si `DT_STRTAB` acota
+una tabla de símbolos con entradas completas en el layout soportado. Tablas
+de secciones incoherentes no activan este camino alternativo. Consulta el
+[contrato](docs/contrato_integracion.md) para el alcance y las limitaciones.
 
 ## Knowledge required
 ### ELF64 binaries structure

@@ -193,7 +193,7 @@ static int valid_elf64(arr elf, size_t stub_size, size_t stub_entry_offset)
 	Elf64_Ehdr h;
 	Elf64_Phdr p;
 	uint64_t max_end = 0;
-	int loads = 0;
+	int loads = 0, phdrs = 0;
 
 	if (!elf.arr || elf.len < sizeof(h) || !stub_size || stub_entry_offset >= stub_size)
 		return 0;
@@ -211,6 +211,7 @@ static int valid_elf64(arr elf, size_t stub_size, size_t stub_entry_offset)
 		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
 		if (p.p_offset > elf.len || p.p_filesz > elf.len - p.p_offset ||
 			p.p_vaddr > UINT64_MAX - p.p_memsz) return 0;
+		if (p.p_type == PT_PHDR && (phdrs++ || loads)) return 0;
 		if (p.p_type == PT_LOAD)
 		{
 			if (p.p_filesz > p.p_memsz || (p.p_align > 1 &&
@@ -233,7 +234,7 @@ static int valid_elf64(arr elf, size_t stub_size, size_t stub_entry_offset)
 		if (p.p_type == PT_LOAD && p.p_vaddr + p.p_memsz > max_end)
 			max_end = p.p_vaddr + p.p_memsz;
 	}
-	size_t table_size = ((size_t)h.e_phnum + 1) * sizeof(p);
+	size_t table_size = ((size_t)h.e_phnum + 1 + !phdrs) * sizeof(p);
 	if (!loads || max_end > UINT64_MAX - 0xfff || elf.len > SIZE_MAX - 0xfff ||
 		stub_size > SIZE_MAX - table_size || table_size + stub_size > SIZE_MAX - 0xfff)
 		return 0;
@@ -257,20 +258,22 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 
 	Elf64_Ehdr *hdr = (Elf64_Ehdr*)elf64;
 
-	
 	size_t prev_n_phdrs = hdr->e_phnum;
-	size_t n_phdrs = prev_n_phdrs + 1;
-
-
-
-	// Copy table to stack to modify it better
 	Elf64_Phdr *old_phdr_table = (Elf64_Phdr*)((char*)elf.arr + hdr->e_phoff);
+	int add_phdr = 1;
+	for (size_t i = 0; i < prev_n_phdrs; i++)
+		if (old_phdr_table[i].p_type == PT_PHDR) add_phdr = 0;
+	size_t n_phdrs = prev_n_phdrs + 1 + add_phdr;
+
+	/* Prepend a new PT_PHDR when absent: it must precede every PT_LOAD.
+	 * Preserve every original entry, including PT_NULL, notes and properties. */
 	Elf64_Phdr new_phdr_table[n_phdrs];
 	size_t table_size = sizeof(Elf64_Phdr) * n_phdrs;
 
+	ft_memset(new_phdr_table, 0, table_size);
+	if (add_phdr) new_phdr_table[0].p_type = PT_PHDR;
 	for (size_t i = 0; i < prev_n_phdrs; i++)
-		new_phdr_table[i] = old_phdr_table[i];
-	ft_memset(&new_phdr_table[prev_n_phdrs], 0, sizeof(Elf64_Phdr));
+		new_phdr_table[i + add_phdr] = old_phdr_table[i];
 
 	// append stub to table
 	char *to_append = mem_append((char*)new_phdr_table, table_size, (char*)stub, stub_size, false, false);
@@ -287,7 +290,7 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 	hdr = (Elf64_Ehdr*)elf64;
 
 	size_t max_vaddr_end = 0;
-	for (size_t i = 0; i < hdr->e_phnum; i++)
+	for (size_t i = 0; i < n_phdrs - 1; i++)
 	{
 		// Get max virtual address
 		if (new_phdr_table[i].p_type != PT_LOAD) continue;
@@ -314,7 +317,7 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 	new_phdr.p_paddr = new_vaddr;
 
 	Elf64_Phdr *phdr_table = ((Elf64_Phdr*)((char*)elf.arr + phoff));
-	Elf64_Phdr *appended_phdr = phdr_table + prev_n_phdrs;
+	Elf64_Phdr *appended_phdr = phdr_table + n_phdrs - 1;
 	*appended_phdr = new_phdr;
 
 	// Update program headers
@@ -345,7 +348,47 @@ arr append_stub_elf64(arr elf, unsigned char *stub, size_t stub_size, size_t stu
 	return elf;
 }
 
-/* Require a section-backed region whose pages can be restored to RX. */
+/* Without sections, leave code before entry (including ordinary .init/.plt)
+ * untouched. Stop before DT_INIT/DT_FINI if either follows entry. The loader
+ * validator must still prove that no metadata overlaps the selected bytes. */
+static int select_entry_region(arr elf, Elf64_Shdr *text)
+{
+	Elf64_Ehdr h;
+	Elf64_Phdr p;
+	int found = 0;
+	ft_memcpy(&h, elf.arr, sizeof(h));
+	for (size_t i = 0; i < h.e_phnum; i++)
+	{
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		if (p.p_type != PT_LOAD || h.e_entry < p.p_vaddr ||
+			h.e_entry - p.p_vaddr >= p.p_filesz) continue;
+		if (found++ || p.p_flags != (PF_R | PF_X)) return 0;
+		text->sh_type = SHT_PROGBITS;
+		text->sh_flags = SHF_ALLOC | SHF_EXECINSTR;
+		text->sh_addr = h.e_entry;
+		text->sh_offset = p.p_offset + h.e_entry - p.p_vaddr;
+		text->sh_size = p.p_filesz - (h.e_entry - p.p_vaddr);
+	}
+	if (!found) return 0;
+	for (size_t i = 0; i < h.e_phnum; i++)
+	{
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		if (p.p_type != PT_DYNAMIC) continue;
+		if (p.p_filesz % sizeof(Elf64_Dyn) || p.p_filesz / sizeof(Elf64_Dyn) > 1024) return 0;
+		for (uint64_t j = 0; j < p.p_filesz; j += sizeof(Elf64_Dyn))
+		{
+			Elf64_Dyn d;
+			ft_memcpy(&d, (char *)elf.arr + p.p_offset + j, sizeof(d));
+			if (d.d_tag == DT_NULL) break;
+			if ((d.d_tag == DT_INIT || d.d_tag == DT_FINI) &&
+				d.d_un.d_ptr >= text->sh_addr && d.d_un.d_ptr - text->sh_addr < text->sh_size)
+				text->sh_size = d.d_un.d_ptr - text->sh_addr;
+		}
+	}
+	return (text->sh_size & ~(uint64_t)3) >= 8;
+}
+
+/* Require a region whose pages can be restored to RX, with optional sections. */
 static int select_text(arr elf, Elf64_Shdr *text)
 {
 	Elf64_Ehdr h;
@@ -353,21 +396,31 @@ static int select_text(arr elf, Elf64_Shdr *text)
 	Elf64_Phdr p;
 	int found = 0, mapped = 0;
 	ft_memcpy(&h, elf.arr, sizeof(h));
-	if (!h.e_shnum || h.e_shstrndx >= h.e_shnum || h.e_shentsize != sizeof(s) ||
-		h.e_shoff > elf.len || h.e_shnum > (elf.len - h.e_shoff) / sizeof(s)) return 0;
-	ft_memcpy(&names, (char *)elf.arr + h.e_shoff + h.e_shstrndx * sizeof(s), sizeof(names));
-	if (names.sh_type != SHT_STRTAB || names.sh_offset > elf.len ||
-		names.sh_size > elf.len - names.sh_offset) return 0;
-	for (size_t i = 0; i < h.e_shnum; i++)
+	if (!h.e_shnum)
 	{
-		ft_memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
-		if (s.sh_name >= names.sh_size || !ft_memchr((char *)elf.arr + names.sh_offset + s.sh_name, 0, names.sh_size - s.sh_name)) return 0;
-		if (ft_strcmp((char *)elf.arr + names.sh_offset + s.sh_name, ".text")) continue;
-		if (found++ || s.sh_type != SHT_PROGBITS || (s.sh_flags & (SHF_ALLOC | SHF_EXECINSTR | SHF_WRITE)) != (SHF_ALLOC | SHF_EXECINSTR) ||
-			s.sh_offset > elf.len || s.sh_size > elf.len - s.sh_offset || s.sh_addr > UINT64_MAX - s.sh_size ||
-			(s.sh_size & ~(uint64_t)3) < 8 ||
-			h.e_entry < s.sh_addr || h.e_entry >= s.sh_addr + s.sh_size) return 0;
-		*text = s;
+		/* Do not reinterpret broken or extended section tables as absent. */
+		if (h.e_shoff || h.e_shstrndx || (h.e_shentsize && h.e_shentsize != sizeof(s)) ||
+			!select_entry_region(elf, text)) return 0;
+		found = 1;
+	}
+	else
+	{
+		if (h.e_shstrndx >= h.e_shnum || h.e_shentsize != sizeof(s) ||
+			h.e_shoff > elf.len || h.e_shnum > (elf.len - h.e_shoff) / sizeof(s)) return 0;
+		ft_memcpy(&names, (char *)elf.arr + h.e_shoff + h.e_shstrndx * sizeof(s), sizeof(names));
+		if (names.sh_type != SHT_STRTAB || names.sh_offset > elf.len ||
+			names.sh_size > elf.len - names.sh_offset) return 0;
+		for (size_t i = 0; i < h.e_shnum; i++)
+		{
+			ft_memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
+			if (s.sh_name >= names.sh_size || !ft_memchr((char *)elf.arr + names.sh_offset + s.sh_name, 0, names.sh_size - s.sh_name)) return 0;
+			if (ft_strcmp((char *)elf.arr + names.sh_offset + s.sh_name, ".text")) continue;
+			if (found++ || s.sh_type != SHT_PROGBITS || (s.sh_flags & (SHF_ALLOC | SHF_EXECINSTR | SHF_WRITE)) != (SHF_ALLOC | SHF_EXECINSTR) ||
+				s.sh_offset > elf.len || s.sh_size > elf.len - s.sh_offset || s.sh_addr > UINT64_MAX - s.sh_size ||
+				(s.sh_size & ~(uint64_t)3) < 8 ||
+				h.e_entry < s.sh_addr || h.e_entry >= s.sh_addr + s.sh_size) return 0;
+			*text = s;
+		}
 	}
 	if (!found || text->sh_addr + text->sh_size > UINT64_MAX - 0xfff) return 0;
 	if (text->sh_offset < sizeof(h) ||
@@ -480,9 +533,212 @@ static int safe_rela(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size,
 	return 1;
 }
 
+/* Decode RELR without applying it: the interpreter relocates before our entry.
+ * An even entry is an address; an odd entry covers the next 63 pointer slots. */
+static int safe_relr(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t size)
+{
+	uint64_t off, next = 0;
+	int have_address = 0;
+	if (!size) return addr == 0;
+	if (addr % sizeof(uint64_t) || size % sizeof(uint64_t) ||
+		!metadata_offset(elf, addr, size, text, &off)) return 0;
+	Elf64_Ehdr h;
+	ft_memcpy(&h, elf.arr, sizeof(h));
+	for (size_t i = 0; i < h.e_phnum; i++)
+	{
+		Elf64_Phdr p;
+		ft_memcpy(&p, (char *)elf.arr + h.e_phoff + i * sizeof(p), sizeof(p));
+		if (p.p_type == PT_LOAD && p.p_offset < off + size && off < p.p_offset + p.p_filesz &&
+			(p.p_flags & (PF_R | PF_W)) != PF_R) return 0;
+	}
+	for (uint64_t i = 0; i < size; i += sizeof(uint64_t))
+	{
+		uint64_t entry;
+		ft_memcpy(&entry, (char *)elf.arr + off + i, sizeof(entry));
+		if (!(entry & 1))
+		{
+			if (entry > UINT64_MAX - sizeof(uint64_t) ||
+				!writable_target(elf, entry, sizeof(uint64_t))) return 0;
+			next = entry + sizeof(uint64_t);
+			have_address = 1;
+		}
+		else
+		{
+			if (!have_address || next > UINT64_MAX - 63 * sizeof(uint64_t)) return 0;
+			for (unsigned bit = 1; bit < 64; bit++)
+				if ((entry & ((uint64_t)1 << bit)) &&
+					!writable_target(elf, next + (bit - 1) * sizeof(uint64_t), sizeof(uint64_t))) return 0;
+			next += 63 * sizeof(uint64_t);
+		}
+	}
+	return 1;
+}
+
+/* Hash tables bound dynsym when no section headers are available. All reads
+ * remain in a single file-backed load and outside the encrypted region. */
+static int hash_symbol_count(arr elf, Elf64_Shdr text, uint64_t addr,
+	int gnu, uint64_t *count)
+{
+	uint64_t off, bytes;
+	uint32_t header[4] = {0};
+	if (!metadata_offset(elf, addr, gnu ? 16 : 8, text, &off)) return 0;
+	ft_memcpy(header, (char *)elf.arr + off, gnu ? 16 : 8);
+	if (!header[0] || !header[1]) return 0;
+	if (!gnu)
+	{
+		bytes = (2 + (uint64_t)header[0] + header[1]) * 4;
+		if (!metadata_offset(elf, addr, bytes, text, &off)) return 0;
+		for (uint64_t i = 8; i < bytes; i += 4)
+		{
+			uint32_t index;
+			ft_memcpy(&index, (char *)elf.arr + off + i, 4);
+			if (index >= header[1]) return 0;
+		}
+		uint64_t budget = header[1];
+		for (uint64_t i = 0; i < header[0]; i++)
+		{
+			uint32_t index;
+			ft_memcpy(&index, (char *)elf.arr + off + 8 + i * 4, 4);
+			while (index)
+			{
+				if (!budget) return 0;
+				budget--;
+				ft_memcpy(&index, (char *)elf.arr + off + 8 + ((uint64_t)header[0] + index) * 4, 4);
+			}
+		}
+		*count = header[1];
+		return 1;
+	}
+	if (!header[2] || (header[2] & (header[2] - 1)) || header[3] >= 32) return 0;
+	bytes = 16 + (uint64_t)header[2] * 8 + (uint64_t)header[0] * 4;
+	if (!metadata_offset(elf, addr, bytes, text, &off)) return 0;
+	uint32_t maximum = 0;
+	for (uint64_t i = 16 + (uint64_t)header[2] * 8; i < bytes; i += 4)
+	{
+		uint32_t index;
+		ft_memcpy(&index, (char *)elf.arr + off + i, 4);
+		if (index && index < header[1]) return 0;
+		if (index > maximum) maximum = index;
+	}
+	*count = header[1];
+	/* An empty GNU hash does not give the total number of imported symbols. */
+	if (!maximum) { *count = 0; return 1; }
+	if (maximum > elf.len / sizeof(Elf64_Sym)) return 0;
+	uint64_t chain = (uint64_t)maximum - header[1];
+	uint64_t capacity = (elf.len - off - bytes) / 4;
+	for (; chain < capacity; chain++)
+	{
+		uint32_t value;
+		if (!metadata_offset(elf, addr, bytes + (chain + 1) * 4, text, &off)) return 0;
+		ft_memcpy(&value, (char *)elf.arr + off + bytes + chain * 4, 4);
+		if (value & 1)
+		{
+			*count = header[1] + chain + 1;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int dynamic_symbols(arr elf, Elf64_Shdr text, uint64_t addr,
+	uint64_t straddr, uint64_t hash, uint64_t gnu_hash, Elf64_Shdr *symbols)
+{
+	uint64_t count = 0, gnu_count = 0, off;
+	if ((!hash && !gnu_hash) ||
+		(hash && !hash_symbol_count(elf, text, hash, 0, &count)) ||
+		(gnu_hash && !hash_symbol_count(elf, text, gnu_hash, 1, &gnu_count))) return 0;
+	if (hash && gnu_hash && gnu_count && count != gnu_count) return 0;
+	if (!hash) count = gnu_count;
+	if (!count)
+	{
+		/* Supported empty-GNU-hash layout: dynstr immediately follows dynsym.
+		 * Do not use the end of a load as an invented symbol-table size. */
+		if (straddr <= addr || (straddr - addr) % sizeof(Elf64_Sym)) return 0;
+		count = (straddr - addr) / sizeof(Elf64_Sym);
+	}
+	if (gnu_hash && !gnu_count)
+	{
+		uint32_t minimum;
+		if (!metadata_offset(elf, gnu_hash, 16, text, &off)) return 0;
+		ft_memcpy(&minimum, (char *)elf.arr + off + 4, sizeof(minimum));
+		if (minimum > count) return 0;
+	}
+	if (!count || count > elf.len / sizeof(Elf64_Sym) ||
+		!metadata_offset(elf, addr, count * sizeof(Elf64_Sym), text, &off)) return 0;
+	symbols->sh_addr = addr;
+	symbols->sh_offset = off;
+	symbols->sh_size = count * sizeof(Elf64_Sym);
+	return 1;
+}
+
+static int dynamic_string(arr elf, uint64_t off, uint64_t size, uint64_t index)
+{
+	return index < size && ft_memchr((char *)elf.arr + off + index, 0, size - index);
+}
+
+/* Version records and auxiliary lists contain relative offsets, not arrays of
+ * fixed-size records. Walk forward only, with an aggregate file-size budget. */
+static int safe_versions(arr elf, Elf64_Shdr text, uint64_t addr, uint64_t count,
+	int definitions, uint64_t stroff, uint64_t strsize, uint16_t *maximum)
+{
+	uint64_t header_size = definitions ? sizeof(Elf64_Verdef) : sizeof(Elf64_Verneed);
+	uint64_t aux_size = definitions ? sizeof(Elf64_Verdaux) : sizeof(Elf64_Vernaux);
+	uint64_t budget = elf.len / aux_size;
+	if (!count) return addr == 0;
+	if (!addr || count > elf.len / header_size) return 0;
+	for (uint64_t i = 0; i < count; i++)
+	{
+		uint64_t off, aux, next, naux;
+		if (!metadata_offset(elf, addr, header_size, text, &off)) return 0;
+		if (definitions)
+		{
+			Elf64_Verdef v;
+			ft_memcpy(&v, (char *)elf.arr + off, sizeof(v));
+			if (v.vd_version != VER_DEF_CURRENT) return 0;
+			if ((v.vd_ndx & 0x7fff) > *maximum) *maximum = v.vd_ndx & 0x7fff;
+			aux = v.vd_aux; next = v.vd_next; naux = v.vd_cnt;
+		}
+		else
+		{
+			Elf64_Verneed v;
+			ft_memcpy(&v, (char *)elf.arr + off, sizeof(v));
+			if (v.vn_version != VER_NEED_CURRENT ||
+				!dynamic_string(elf, stroff, strsize, v.vn_file)) return 0;
+			aux = v.vn_aux; next = v.vn_next; naux = v.vn_cnt;
+		}
+		if (!naux || naux > budget || aux < header_size || aux > UINT64_MAX - addr) return 0;
+		budget -= naux;
+		aux += addr;
+		for (uint64_t j = 0; j < naux; j++)
+		{
+			uint64_t name, step;
+			if (!metadata_offset(elf, aux, aux_size, text, &off)) return 0;
+			if (definitions)
+			{
+				Elf64_Verdaux v;
+				ft_memcpy(&v, (char *)elf.arr + off, sizeof(v));
+				name = v.vda_name; step = v.vda_next;
+			}
+			else
+			{
+				Elf64_Vernaux v;
+				ft_memcpy(&v, (char *)elf.arr + off, sizeof(v));
+				if ((v.vna_other & 0x7fff) > *maximum) *maximum = v.vna_other & 0x7fff;
+				name = v.vna_name; step = v.vna_next;
+			}
+			if (!dynamic_string(elf, stroff, strsize, name) ||
+				(j + 1 == naux ? step != 0 : step < aux_size) || step > UINT64_MAX - aux) return 0;
+			aux += step;
+		}
+		if ((i + 1 == count ? next != 0 : next < header_size) || next > UINT64_MAX - addr) return 0;
+		addr += next;
+	}
+	return 1;
+}
+
 /* This is deliberately not a general dynamic-linker verifier. Accept the
- * ordinary RELA ABI, reject pre-entry callbacks and unknown dynamic features.
- * Sections provide bounded sizes for loader tables; dynamic pointers must agree. */
+ * ordinary RELA/RELR ABI, reject pre-entry callbacks and unknown dynamic features.
+ * Use sections when present, otherwise bound tables through loads and hashes. */
 static int safe_loader(arr elf, Elf64_Shdr text)
 {
 	Elf64_Ehdr h;
@@ -493,6 +749,10 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 	uint64_t syment = 0, relaent = 0, pltrel = 0, off;
 	uint64_t relative_count = 0, straddr = 0, strsize = 0, stroff = 0;
 	uint64_t initaddr = 0, initsz = 0, finiaddr = 0, finisz = 0;
+	uint64_t relr = 0, relrsz = 0, relrent = 0;
+	uint64_t hash = 0, gnu_hash = 0, versym = 0;
+	uint64_t verneed = 0, verneednum = 0, verdef = 0, verdefnum = 0;
+	unsigned relr_tags = 0;
 	ft_memcpy(&h, elf.arr, sizeof(h));
 	for (size_t i = 0; i < h.e_phnum; i++)
 	{
@@ -500,7 +760,8 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 		if (p.p_type == PT_PHDR)
 		{
 			if (phdrs++ || p.p_offset != h.e_phoff || p.p_filesz != h.e_phnum * sizeof(p) ||
-				p.p_memsz != p.p_filesz) return 0;
+				p.p_memsz != p.p_filesz ||
+				!metadata_offset(elf, p.p_vaddr, p.p_filesz, text, &off) || off != p.p_offset) return 0;
 		}
 		if (p.p_type == PT_INTERP)
 		{
@@ -524,7 +785,7 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 		}
 		return 1;
 	}
-	if (dynamics != 1 || phdrs != 1 || !dynamic.p_filesz ||
+	if (dynamics != 1 || !dynamic.p_filesz ||
 		dynamic.p_filesz / sizeof(Elf64_Dyn) > 1024 ||
 		dynamic.p_filesz % sizeof(Elf64_Dyn) ||
 		!metadata_offset(elf, dynamic.p_vaddr, dynamic.p_filesz, text, &off) ||
@@ -571,6 +832,9 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 		case DT_RELA: rela = d.d_un.d_ptr; break;
 		case DT_RELASZ: relasz = d.d_un.d_val; break;
 		case DT_RELAENT: relaent = d.d_un.d_val; break;
+		case DT_RELR: relr = d.d_un.d_ptr; relr_tags |= 1; break;
+		case DT_RELRSZ: relrsz = d.d_un.d_val; relr_tags |= 2; break;
+		case DT_RELRENT: relrent = d.d_un.d_val; relr_tags |= 4; break;
 		case DT_JMPREL: jmprel = d.d_un.d_ptr; break;
 		case DT_PLTRELSZ: pltsz = d.d_un.d_val; break;
 		case DT_PLTREL: pltrel = d.d_un.d_val; break;
@@ -590,8 +854,8 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 			return 0;
 		case DT_NEEDED: case DT_SONAME: case DT_RPATH: case DT_RUNPATH:
 		case DT_DEBUG: case DT_BIND_NOW:
-		case DT_VERNEEDNUM: case DT_VERDEFNUM:
-			break;
+		case DT_VERNEEDNUM: verneednum = d.d_un.d_val; break;
+		case DT_VERDEFNUM: verdefnum = d.d_un.d_val; break;
 		case DT_STRTAB: case DT_HASH: case DT_GNU_HASH: case DT_PLTGOT:
 		case DT_INIT: case DT_FINI: case DT_INIT_ARRAY: case DT_FINI_ARRAY:
 		case DT_VERSYM: case DT_VERNEED: case DT_VERDEF:
@@ -599,6 +863,11 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 			if (d.d_tag == DT_STRTAB) straddr = d.d_un.d_ptr;
 			if (d.d_tag == DT_INIT_ARRAY) initaddr = d.d_un.d_ptr;
 			if (d.d_tag == DT_FINI_ARRAY) finiaddr = d.d_un.d_ptr;
+			if (d.d_tag == DT_HASH) hash = d.d_un.d_ptr;
+			if (d.d_tag == DT_GNU_HASH) gnu_hash = d.d_un.d_ptr;
+			if (d.d_tag == DT_VERSYM) versym = d.d_un.d_ptr;
+			if (d.d_tag == DT_VERNEED) verneed = d.d_un.d_ptr;
+			if (d.d_tag == DT_VERDEF) verdef = d.d_un.d_ptr;
 			int matched = 0;
 			for (size_t j = 0; j < h.e_shnum; j++)
 			{
@@ -606,13 +875,49 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 				if ((s.sh_flags & SHF_ALLOC) && s.sh_type != SHT_NOBITS && s.sh_size &&
 					d.d_un.d_ptr == s.sh_addr && s.sh_addr != text.sh_addr) matched = 1;
 			}
-			if (!matched) return 0;
+			if (h.e_shnum ? !matched :
+				!metadata_offset(elf, d.d_un.d_ptr, d.d_tag == DT_PLTGOT ? 24 : 1, text, &off)) return 0;
 			break;
 		}
 		default: return 0;
 		}
 	}
 	if (!terminated || !strsize || !metadata_offset(elf, straddr, strsize, text, &stroff)) return 0;
+	if (!h.e_shnum)
+	{
+		uint16_t maximum_version = 1;
+		if (syment != sizeof(Elf64_Sym) ||
+			!dynamic_symbols(elf, text, symaddr, straddr, hash, gnu_hash, &symbols) ||
+			!safe_versions(elf, text, verneed, verneednum, 0, stroff, strsize, &maximum_version) ||
+			!safe_versions(elf, text, verdef, verdefnum, 1, stroff, strsize, &maximum_version)) return 0;
+		if (versym)
+		{
+			uint64_t count = symbols.sh_size / sizeof(Elf64_Sym);
+			if (!metadata_offset(elf, versym, count * sizeof(uint16_t), text, &off)) return 0;
+			for (uint64_t i = 0; i < count; i++)
+			{
+				uint16_t version;
+				ft_memcpy(&version, (char *)elf.arr + off + i * sizeof(version), sizeof(version));
+				if ((version & 0x7fff) > maximum_version) return 0;
+			}
+		}
+	}
+	if (relr_tags)
+	{
+		if (relr_tags != 7 || relrent != sizeof(uint64_t)) return 0;
+		/* Keep the table read-only so its own relocations cannot rewrite entries
+		 * that the interpreter has yet to decode. Require coherent section bounds. */
+		int matched = 0;
+		for (size_t i = 0; i < h.e_shnum && relrsz; i++)
+		{
+			ft_memcpy(&s, (char *)elf.arr + h.e_shoff + i * sizeof(s), sizeof(s));
+			if (s.sh_type != SHT_RELR || s.sh_addr != relr) continue;
+			if (matched++ || s.sh_size != relrsz || s.sh_entsize != sizeof(uint64_t) ||
+				(s.sh_flags & (SHF_ALLOC | SHF_WRITE)) != SHF_ALLOC ||
+				!metadata_offset(elf, relr, relrsz, text, &off) || off != s.sh_offset) return 0;
+		}
+		if ((h.e_shnum && relrsz && !matched) || !safe_relr(elf, text, relr, relrsz)) return 0;
+	}
 	if ((initsz && (initsz % sizeof(uint64_t) ||
 		!metadata_offset(elf, initaddr, initsz, text, &off))) ||
 		(finisz && (finisz % sizeof(uint64_t) ||
@@ -621,6 +926,7 @@ static int safe_loader(arr elf, Elf64_Shdr text)
 	{
 		Elf64_Sym sym;
 		ft_memcpy(&sym, (char *)elf.arr + symbols.sh_offset + i, sizeof(sym));
+		if (ELF64_ST_TYPE(sym.st_info) == STT_GNU_IFUNC && sym.st_shndx != SHN_UNDEF) return 0;
 		if (sym.st_name >= strsize || !ft_memchr((char *)elf.arr + stroff + sym.st_name, 0, strsize - sym.st_name)) return 0;
 	}
 	for (uint64_t i = 0; i < dynamic.p_filesz; i += sizeof(Elf64_Dyn))

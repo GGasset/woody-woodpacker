@@ -9,14 +9,19 @@ decisiones pueden revisarse si la integración demuestra que son insuficientes.
 
 El inserter conserva el enfoque de añadir al final del archivo una tabla de
 program headers y un segmento `PT_LOAD` RX con la tabla y el stub. Alinea ambos
-a 4096 bytes, actualiza `e_phoff`, `e_phnum`, `e_entry` y, si existe, `PT_PHDR`.
+a 4096 bytes y actualiza `e_phoff`, `e_phnum`, `e_entry` y `PT_PHDR`. Si falta
+`PT_PHDR`, crea una entrada al principio de la nueva tabla, antes de cualquier
+`PT_LOAD`, sin reemplazar entradas originales. Añade una entrada por la nueva
+carga y otra por `PT_PHDR` cuando falta; no reutiliza `PT_NULL`, notas ni propiedades.
 No desplaza los segmentos originales. Esto aún no demuestra que todos los ELF
 aceptados puedan cargarse: hay que ampliar las validaciones y pruebas.
 
 Actualmente acepta ELF64 little-endian x86-64 `ET_EXEC` estáticos y dinámicos,
-y PIE dinámicos `ET_DYN`, con hasta 1024 program headers, y una sección `.text` con
-el entry dentro de un único segmento RX. Se cifra el prefijo múltiplo de cuatro
-de `.text`, se inserta el stub real y se parchean clave, longitud y deltas.
+y PIE dinámicos `ET_DYN`, con hasta 1024 program headers de entrada y una región
+verificable en un único segmento RX. Con secciones se usa `.text` y se exige
+el entry dentro de ella. Sin secciones se usa el recorrido desde el entry
+descrito abajo. Se cifra el prefijo múltiplo de cuatro de la región elegida,
+se inserta el stub real y se parchean clave, longitud y deltas.
 Los offsets y el blob se generan juntos a partir del mismo objeto sin
 relocaciones. La salida se crea exclusivamente si no existe; no se
 sobrescriben archivos previos. Si falla la escritura o el cierre se intenta borrar
@@ -34,7 +39,9 @@ al código cifrado del ejecutable antes del entry quedan fuera del soporte.
    cargas ordenadas, direcciones inferiores a 2^47 y páginas de carga disjuntas.
    Se busca `.text` mediante la tabla de nombres de secciones. Su entry debe
    estar dentro de ella y sus bytes no pueden solapar cabeceras ni otras cargas.
-2. Se comprueba que las páginas de `.text` coinciden con un único `PT_LOAD` RX,
+   Si las secciones están ausentes de forma coherente, se usa la alternativa
+   desde el entry descrita en la siguiente sección.
+2. Se comprueba que las páginas de la región coinciden con un único `PT_LOAD` RX,
    sin otros segmentos de carga que compartan dichas páginas. Los últimos 0–3
    bytes se dejan intactos; el resto debe medir al menos 8 bytes.
 3. En dinámicos se valida el recorrido del cargador descrito a continuación.
@@ -52,26 +59,42 @@ al código cifrado del ejecutable antes del entry quedan fuera del soporte.
 
 `src/stub/generate_header.py` obtiene blob y offsets del mismo objeto durante
 `make`; rechaza relocaciones, símbolos ausentes, campos fuera de rango o
-solapados. El límite de 1024 program headers es una restricción de esta etapa,
-no un límite general del formato ELF. No se debe inferir de estas comprobaciones
+solapados. El límite de 1024 program headers de entrada es una restricción de
+esta etapa, no un límite general del formato ELF. La salida puede tener hasta
+1026 entradas si deben añadirse `PT_PHDR` y `PT_LOAD`. No se debe inferir de estas comprobaciones
 que cualquier estático aceptado sea seguro o que todos los ELF válidos funcionen.
 
 ### Subconjunto dinámico implementado
 
 - Se requiere un único `PT_INTERP` terminado en NUL, un `PT_DYNAMIC` acotado y
-  terminado en `DT_NULL`, y un `PT_PHDR` original coherente. Se actualiza este
-  último para que el cargador reciba la tabla reubicada y calcule la base del PIE.
+  terminado en `DT_NULL`. Si existe `PT_PHDR`, debe ser único, preceder las cargas
+  y describir la tabla original con offset, tamaños y mapeo virtual coherentes.
+  Se actualiza o crea para que el cargador reciba la tabla reubicada y calcule
+  la base del PIE. Se conserva el orden y contenido de las demás entradas.
 - Los metadatos deben estar respaldados por cargas, fuera del texto cifrado;
-  las secciones asignadas deben ser coherentes y los símbolos dinámicos deben
-  coincidir con `DT_SYMTAB`. Se validan tamaños y nombres antes de acceder a ellos.
+  si hay secciones, las asignadas deben ser coherentes y los símbolos dinámicos
+  deben coincidir con `DT_SYMTAB`. Sin secciones se usan hashes y etiquetas con
+  los límites descritos abajo. Se validan tamaños y nombres antes de acceder.
 - Se aceptan relocaciones RELA `NONE`, `RELATIVE`, `64`, `GLOB_DAT`, `JUMP_SLOT`,
   `COPY`, `DTPMOD64`, `DTPOFF64`, `TPOFF64` y `TLSDESC`. Sus índices se acotan;
   los destinos completos deben estar en una carga escribible no ejecutable.
   `COPY` usa el tamaño del símbolo y `TLSDESC` ocupa 16 bytes.
 - Se comprueba el prefijo `DT_RELACOUNT`. Se rechazan `IRELATIVE`, IFUNC definidos
-  en el ejecutable, `DT_PREINIT_ARRAY`/`DT_PREINIT_ARRAYSZ`, `TEXTREL`, REL, RELR,
+  en el ejecutable, `DT_PREINIT_ARRAY`/`DT_PREINIT_ARRAYSZ`, `TEXTREL`, REL,
   etiquetas desconocidas y flags fuera del subconjunto implementado. Este rechazo
   es deliberado: no se descifra antes de la ejecución de callbacks del cargador.
+- RELR dinámico: se requieren conjuntamente `DT_RELR`, `DT_RELRSZ` y
+  `DT_RELRENT`, sin duplicados, con entradas de 8 bytes. Una tabla no vacía debe
+  estar alineada a 8, respaldada por archivo y fuera del texto cifrado. Si hay
+  secciones, debe coincidir con una sección `SHT_RELR` asignada y no escribible,
+  de igual tamaño y tamaño de entrada. Las cargas que exponen sus bytes deben
+  ser legibles no escribibles, con o sin secciones.
+  La representación vacía se admite con dirección y tamaño cero y entrada de 8.
+  Se exige una dirección inicial antes de cualquier bitmap; cada bitmap cubre
+  63 posiciones. Se comprueban desbordamientos del cursor y todos los destinos
+  completos de 8 bytes en una carga escribible no ejecutable. El intérprete aplica
+  las relocaciones antes del entry; el empaquetador solo valida y conserva la tabla.
+  La codificación sigue la [tabla de relocaciones relativas de la gABI](https://gabi.xinuos.com/elf/06-reloc.html#relative-relocation-table).
 - Los constructores y destructores normales del ejecutable se prueban con el
   arranque de libc del entorno. Las bibliotecas compartidas no se cifran y pueden
   ejecutar inicializadores antes del stub; por tanto el mensaje WOODY no tiene
@@ -85,6 +108,43 @@ internas ELF ni un análisis del comportamiento de las dependencias. El soporte
 se prueba con el ABI y el cargador Linux x86-64 del entorno de desarrollo.
 
 ## Alcance y selección de la región
+
+### Alternativa sin tabla de secciones
+
+Se admiten `e_shoff = e_shnum = e_shstrndx = 0`, con `e_shentsize` cero o el
+tamaño normal de `Elf64_Shdr`. Una tabla presente pero incoherente, o un formato
+extendido no soportado, se rechaza; no se reinterpreta como ausencia.
+
+Se busca una única carga RX respaldada por archivo que contenga el entry. La
+región empieza exactamente en el entry y termina al final de sus bytes en el
+archivo, o antes de `DT_INIT`/`DT_FINI` si alguna de esas direcciones está dentro
+del intervalo. No se cifra el prefijo previo al entry ni se incluye BSS. Se
+mantienen las comprobaciones de tamaño mínimo, páginas disjuntas, alias de
+archivo, cabeceras, metadatos y destinos de relocación. No se afirma que toda
+esa región sea `.text`, ni que se cifre todo el código del ejecutable.
+
+Para dinámicos, `PT_DYNAMIC` acota las etiquetas y `PT_LOAD` los bytes de las
+tablas. `DT_HASH` proporciona `nchain`; para GNU hash no vacío se acotan header,
+bloom, buckets y la cadena terminal del bucket de mayor índice. Se rechazan
+índices fuera de rango, cadenas SysV cíclicas y cadenas GNU sin terminador dentro
+del respaldo en archivo. Cuando están ambos hashes, sus cuentas no vacías deben
+coincidir. Todos los símbolos recorridos se validan y se rechazan IFUNC propios.
+
+**Caso GNU hash vacío:** no proporciona el total de símbolos importados. Sin
+SysV solo se soporta el layout donde `DT_STRTAB > DT_SYMTAB` y la distancia es
+múltiplo exacto de `sizeof(Elf64_Sym)`; ese intervalo acota el recorrido, sujeto
+a respaldo íntegro, nombres y demás comprobaciones. Se rechaza un `symoffset`
+mayor que la cuenta obtenida. No se inventa una cuenta hasta el final de la carga.
+Esto es una restricción de layout, no una regla general de todos los ELF.
+
+Se acotan la tabla completa `DT_VERSYM` y las listas `DT_VERNEED`/`DT_VERDEF` y
+sus auxiliares, con progreso hacia delante, presupuesto global ligado al archivo,
+versiones de formato, nombres y límites de índices. Las tablas RELA/RELR y los
+arrays init/fini siguen validados por sus tamaños y segmentos. Estas
+comprobaciones no certifican toda la semántica de hashes/versiones ni analizan
+las dependencias o llamadas arbitrarias anteriores al entry.
+
+### Reglas comunes
 
 - El objetivo inicial son ejecutables Linux x86-64 ELF64 `ET_EXEC` y PIE
   `ET_DYN`, incluidos los enlazados dinámicamente, siempre que superen las

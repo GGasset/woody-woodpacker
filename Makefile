@@ -56,6 +56,9 @@ test-symbols: $(PACKER)
 
 test: test-inserter test-stub test-stub-entry test-errors test-libft test-symbols
 
+probe-compatibility: $(PACKER)
+	CC="$(CC)" python3 tests/probe_compatibility.py
+
 clean:
 	rm -f $(STUB_OBJ) $(STUB_LINKED) $(STUB_HEADER)
 
@@ -66,4 +69,4 @@ re:
 	$(MAKE) fclean
 	$(MAKE) all
 
-.PHONY: all clean fclean re test test-stub test-stub-entry test-inserter test-errors test-libft test-symbols
+.PHONY: all clean fclean re test test-stub test-stub-entry test-inserter test-errors test-libft test-symbols probe-compatibility
