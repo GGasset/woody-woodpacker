@@ -1,18 +1,21 @@
 
 #include "btea.h"
 
-void btea_encrypt(uint32_t *v, const uint32_t key[4], short n)
+void btea_encrypt(uint32_t *v, const uint32_t key[4], size_t n)
 {
     uint32_t y, z, sum;
-    unsigned p, rounds, e;
+    size_t p;
+    unsigned rounds, e;
 
+	if (n < 2)
+		return;
 	rounds = 6 + 52/n;
 	sum = 0;
 	z = v[n-1];
 	do {
 	  sum += DELTA;
 	  e = (sum >> 2) & 3;
-	  for (p=0; p<(unsigned)(n-1); p++) {
+	  for (p=0; p<n-1; p++) {
 		y = v[p+1]; 
 		z = v[p] += MX;
 	  }
@@ -21,11 +24,14 @@ void btea_encrypt(uint32_t *v, const uint32_t key[4], short n)
 	} while (--rounds);
 }
 
-void btea_decrypt(uint32_t *v, const uint32_t key[4], short n)
+void btea_decrypt(uint32_t *v, const uint32_t key[4], size_t n)
 {
 	uint32_t y, z, sum;
-    unsigned p, rounds, e;
+    size_t p;
+    unsigned rounds, e;
 
+	if (n < 2)
+		return;
 	rounds = 6 + 52/n;
 	sum = rounds*DELTA;
 	y = v[0];
@@ -85,7 +91,7 @@ int main()
 
 	clock_t start = clock(), diff;
 
-	btea_encrypt((uint32_t *)random_bytes, (uint32_t*)key, n_bytes);
+	btea_encrypt((uint32_t *)random_bytes, (uint32_t*)key, n_bytes / sizeof(uint32_t));
 
 	diff = clock() - start;
 	double msec = diff * 1000 / (double)CLOCKS_PER_SEC;
@@ -99,7 +105,7 @@ int main()
 
 	start = clock();
 
-	btea_decrypt((uint32_t *)random_bytes, (uint32_t*)key, n_bytes);
+	btea_decrypt((uint32_t *)random_bytes, (uint32_t*)key, n_bytes / sizeof(uint32_t));
 
 	diff = clock() - start;
 	msec = diff * 1000 / (double)CLOCKS_PER_SEC;

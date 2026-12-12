@@ -35,7 +35,7 @@ al código cifrado del ejecutable antes del entry quedan fuera del soporte.
    estar dentro de ella y sus bytes no pueden solapar cabeceras ni otras cargas.
 2. Se comprueba que las páginas de `.text` coinciden con un único `PT_LOAD` RX,
    sin otros segmentos de carga que compartan dichas páginas. Los últimos 0–3
-   bytes se dejan intactos; el resto debe medir entre 8 y 131068 bytes.
+   bytes se dejan intactos; el resto debe medir al menos 8 bytes.
 3. En dinámicos se valida el recorrido del cargador descrito a continuación.
    Se leen exactamente 16 bytes de `/dev/urandom`. El inserter añade la nueva
    tabla y el stub ensamblado en un segmento RX, conservando el entry original.
@@ -96,10 +96,10 @@ se prueba con el ABI y el cargador Linux x86-64 del entorno de desarrollo.
   un segmento ejecutable no es suficiente para garantizarlo.
 - Se cifra un prefijo de longitud múltiplo de cuatro; los últimos 0–3 bytes,
   si existen, quedan sin cifrar. No se insertan bytes de padding en el código
-  existente ni se sobreescriben bytes vecinos. El prefijo debe tener entre 8 y
-  131068 bytes, ambos inclusive; si no cumple estos límites se rechaza por
-  ahora. No se trunca silenciosamente una región grande ni se divide en bloques:
-  cualquiera de esas opciones requeriría ampliar el contrato.
+  existente ni se sobreescriben bytes vecinos. El prefijo debe tener al menos 8
+  bytes, sin máximo artificial del cifrador; sigue sujeto a las validaciones de
+  rangos ELF, espacio de direcciones y memoria disponible. Se cifra el prefijo
+  completo como un único bloque, sin truncarlo ni dividirlo.
 - El stub y sus datos no pueden estar dentro de la región cifrada. El entry
   original debe seguir siendo alcanzable después del descifrado. El empaquetador
   comprueba los rangos de archivo y memoria, los desbordamientos y la ausencia
@@ -115,12 +115,12 @@ obtienen los 16 bytes, se aborta. El empaquetador la muestra según el subject.
 La función actual `fill_randomly` todavía no comunica errores ni lecturas
 incompletas: no basta con llamarla para cumplir este requisito.
 
-`btea_encrypt` recibe `n` en **palabras**, no bytes. El contrato inicial usa
-`2 <= n <= 32767`, por el `short` de la implementación C actual en la
-plataforma objetivo; el empaquetador valida antes de convertir y llamar. La
-longitud parcheada en el stub es `n * 4` **en bytes**. El límite se aplica al
-contrato completo aunque el stub pueda admitir otros valores. No se cifra con
-una longitud y se descifra con otra.
+`btea_encrypt` y `btea_decrypt` reciben `size_t n` en **palabras**, no bytes,
+y usan índices `size_t`. Para `n < 2` no acceden al bloque ni a la clave; el
+empaquetador rechaza esos tamaños. En Linux x86-64 el contador es de 64 bits,
+igual que el contador y la división de rondas del stub. La longitud parcheada
+es `n * 4` **en bytes**. Se validan los rangos y desbordamientos antes de cifrar
+y antes del `mprotect`; no se cifra con una longitud y se descifra con otra.
 
 Los campos del blob se escriben en little-endian:
 

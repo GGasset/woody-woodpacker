@@ -85,27 +85,31 @@ message: .ascii "ORIGINAL\\n"
         if (tmp / "woody").read_bytes() == (tmp / "custom-output").read_bytes():
             raise AssertionError("independent packings unexpectedly identical")
 
-        # Pin the current contract at its real integration boundary. The limit
-        # comes from BTEA's signed-short word count, not from the ELF format.
+        # Exercise the former signed-short boundary and multi-megabyte .text.
         entry = struct.unpack_from("<Q", original_bytes, 24)[0]
         base_text = next(s for _, s in sections(original_bytes)
                          if s[1] == 1 and s[3] <= entry < s[3] + s[5])
-        for size in (131068, 131072):
+        for size in (131068, 131072, 131076, 4 * 1024 * 1024 + 3):
             large_source = tmp / f"text-{size}.s"
             large_source.write_text(source.read_text() + f"\n.space {size - base_text[5]}, 0x90\n")
             binary = tmp / f"text-{size}"
             run([os.environ.get("CC", "cc"), "-nostdlib", "-no-pie",
                  str(large_source), "-o", str(binary)], tmp)
-            if size > 131068:
-                reject(binary.read_bytes(), "text-over-limit", tmp)
-                continue
-            output = tmp / "text-at-limit.out"
+            output = tmp / f"text-{size}.out"
             run([str(PACKER), str(binary), str(output)], tmp)
+            data = binary.read_bytes()
+            text = next(s for _, s in sections(data)
+                        if s[1] == 1 and s[3] <= entry < s[3] + s[5])
+            if text[5] != size:
+                raise AssertionError("large fixture has unexpected .text size")
+            tail = text[4] + (size & ~3)
+            if output.read_bytes()[tail:text[4] + size] != data[tail:text[4] + size]:
+                raise AssertionError("unencrypted .text tail was modified")
             result = subprocess.run([str(output), "argument"], cwd=tmp,
                                     capture_output=True, timeout=10)
             if result.returncode != 42 or result.stdout != b"....WOODY....\nORIGINAL\n" or result.stderr:
-                raise AssertionError(f"maximum-size integration failed: {result}")
-            print("OK: encrypted .text at the 131068-byte limit")
+                raise AssertionError(f"large .text integration failed (size={size}): {result}")
+            print(f"OK: encrypted .text of {size} bytes")
 
         # Never overwrite an existing output, including the input itself and aliases.
         alias = tmp / "alias"

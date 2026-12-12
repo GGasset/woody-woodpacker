@@ -21,8 +21,8 @@ los símbolos y las relocaciones RELA admitidas antes de cifrar. Rechaza
 destinos de relocación no escribibles y metadatos o funciones dinámicas no
 admitidos. Se requiere un `PT_PHDR` existente para reubicar la tabla de segmentos.
 También conserva el caso mínimo `ET_DYN` sin intérprete ni tabla dinámica.
-No se garantiza compatibilidad con cualquier ELF: `.text` debe tener entre 8 y
-131068 bytes cifrables, estar respaldada por secciones y ocupar páginas RX sin
+No se garantiza compatibilidad con cualquier ELF: `.text` debe tener al menos 8
+bytes cifrables, estar respaldada por secciones y ocupar páginas RX sin
 solapamientos con otros segmentos. Los estáticos PIE con tabla dinámica siguen
 rechazándose. Las bibliotecas y el intérprete deben ser compatibles con el ABI
 probado y no invocar código cifrado del ejecutable antes de su entry; no se
@@ -82,14 +82,16 @@ compilan en un directorio temporal y no necesitan el inserter.
 
 Se cifra con `btea_encrypt` del proyecto y se verifica el contenido completo
 descifrado, el mensaje exacto y la ejecución del destino parcheado. Se prueban
-2, 3, 16, 1024, 2049 y 32767 palabras, con datos y destino tanto antes como
+2, 3, 16, 1024, 2049, 32767, 32768, 32769, 65536 y 1048576 palabras, con datos y destino tanto antes como
 después del stub. Los datos empiezan cerca de un límite de página; los tamaños
-mayores cubren múltiples páginas. El máximo probado corresponde al límite
-positivo del parámetro `short` de la implementación C. Esta prueba aislada no
+mayores cubren múltiples páginas. También se comprueba el round trip C.
+El contador usa `size_t` en C y 64 bits en ASM, sin el antiguo límite de `short`.
+Esta prueba aislada no
 valida la integración ELF ni la preservación del estado inicial del proceso.
 
-El contrato provisional acepta longitudes cifradas múltiplos de cuatro entre
-8 y 131068 bytes inclusive. El stub rechaza otras longitudes y los desbordamientos
+El contrato acepta longitudes cifradas múltiplos de cuatro de al menos 8 bytes,
+sin máximo artificial de BTEA. La integración prueba hasta 4 MiB de prefijo cifrado
+y una cola de 3 bytes intacta. El stub rechaza otras longitudes y los desbordamientos
 del rango redondeado a páginas. Si falla cualquiera de los dos `mprotect`,
 termina el proceso con código 1 sin saltar al entry; si falla el primero,
 tampoco descifra. Se ignoran los errores de `write`: el mensaje es informativo.

@@ -22,11 +22,12 @@ El texto pide ELF64 y conservación de la ejecución; no define por separado una
 matriz de PIE, RELR, secciones o tamaños. Sus omisiones **no autorizan a considerar
 completo el mandatory** mientras se rechazan ejecutables normales por estas causas.
 
-1. **Tamaño de `.text`: siguiente prioridad.** El prefijo cifrado debe medir entre
-   8 y 131068 bytes. El máximo procede de 32767 palabras y del parámetro `short`
-   de BTEA, no de ELF. La prueba integrada ejecuta el máximo y comprueba el rechazo
-   de 131072 bytes. No se resuelve truncando texto ni cambiando solo la firma C:
-   hay que actualizar conjuntamente algoritmo, stub, contrato y pruebas.
+1. **Tamaño de `.text`: límite de `short` eliminado.** BTEA usa `size_t` para
+   palabras e índices y el stub divide con un contador de 64 bits. El prefijo
+   sigue requiriendo al menos 8 bytes y rangos válidos, pero ya no tiene el máximo
+   artificial de 131068 bytes. Se ejecutan pruebas integradas de 131068, 131072,
+   131076 y 4194307 bytes de `.text`; la última conserva una cola de 3 bytes.
+   El descifrado completo C/ASM se comprueba hasta 1048576 palabras (4 MiB).
 2. **Selección por secciones.** Se exige `.text`, entry dentro de ella y tablas
    de secciones verificables. No se soportan binarios sin esas tablas.
 3. **Carga dinámica acotada.** Se exige `PT_PHDR` existente. No se soportan REL,

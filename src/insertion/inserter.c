@@ -361,7 +361,7 @@ static int select_text(arr elf, Elf64_Shdr *text)
 		if (strcmp((char *)elf.arr + names.sh_offset + s.sh_name, ".text")) continue;
 		if (found++ || s.sh_type != SHT_PROGBITS || (s.sh_flags & (SHF_ALLOC | SHF_EXECINSTR | SHF_WRITE)) != (SHF_ALLOC | SHF_EXECINSTR) ||
 			s.sh_offset > elf.len || s.sh_size > elf.len - s.sh_offset || s.sh_addr > UINT64_MAX - s.sh_size ||
-			(s.sh_size & ~(uint64_t)3) < 8 || (s.sh_size & ~(uint64_t)3) > 131068 ||
+			(s.sh_size & ~(uint64_t)3) < 8 ||
 			h.e_entry < s.sh_addr || h.e_entry >= s.sh_addr + s.sh_size) return 0;
 		*text = s;
 	}
@@ -662,7 +662,7 @@ static int patch_and_encrypt(arr elf, Elf64_Shdr text, uint64_t original_entry, 
 	uint32_t *words = malloc(length);
 	if (!words) return 0;
 	memcpy(words, (char *)elf.arr + text.sh_offset, length);
-	btea_encrypt(words, key, (short)(length / 4));
+	btea_encrypt(words, key, length / sizeof(*words));
 	memcpy((char *)elf.arr + text.sh_offset, words, length);
 	free(words);
 	memcpy(stub + STUB_KEY_OFFSET, key, 16);

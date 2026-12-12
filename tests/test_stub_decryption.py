@@ -32,13 +32,12 @@ def main():
         offsets = [str(symbols[name] - symbols["_start"]) for name in
                    ("stub_key", "enc_delta", "enc_len", "entry_delta")]
         cc = os.environ.get("CC", "cc")
-        # btea.c also contains an unrelated example main; discard its section.
-        run(cc, "-ffunction-sections", "-Dmain=btea_example_main", "-c",
+        run(cc, "-Wall", "-Wextra", "-Werror", "-DBTEA_LIBRARY_ONLY", "-c",
             str(ROOT / "src/encryption/btea.c"), "-o", str(btea))
         run(cc, "-Wall", "-Wextra", "-Werror", "-Wl,--gc-sections",
             "-I", str(ROOT / "src/encryption"), str(ROOT / "tests/stub_decryption.c"),
             str(btea), "-o", str(harness))
-        for n in (2, 3, 16, 1024, 2049, 32767):
+        for n in (2, 3, 16, 1024, 2049, 32767, 32768, 32769, 65536, 1048576):
             for positive in (0, 1):
                 result = subprocess.run(
                     [str(harness), str(blob), str(n), str(positive), *offsets],
@@ -49,7 +48,10 @@ def main():
                                          f"stdout={result.stdout!r}, stderr={result.stderr!r}")
                 print(f"OK: {n} words, {'positive' if positive else 'negative'} deltas")
         for name, value in [("TEST_LENGTH", str(n)) for n in
-                            (0, 4, 7, 9, 131069, 131072, 4294967304)] + [
+                            (0, 4, 7, 9, 131069, 2**64 - 4)] + [
+                                 # Unmapped ranges with word counts beyond 32 bits.
+                                 ("TEST_LENGTH", str(2**34)),
+                                 ("TEST_LENGTH", str(2**34 + 8)),
                                 ("DENY_PROT", "7"), ("DENY_PROT", "5"),
                                 ("TEST_ADDRESS", "0xfffffffffffffffc"),
                                 ("TEST_ADDRESS", "0xfffffffffffffff0")]:

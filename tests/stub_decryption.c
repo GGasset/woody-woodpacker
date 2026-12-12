@@ -85,6 +85,11 @@ int main(int argc, char **argv)
 	int positive, result, status;
 	pid_t child;
 
+	/* Degenerate lengths must not divide by zero or touch either pointer. */
+	for (size_t count = 0; count < 2; count++) {
+		btea_encrypt(NULL, NULL, count);
+		btea_decrypt(NULL, NULL, count);
+	}
 	if (argc != 8)
 		return 2;
 	n = strtoul(argv[2], NULL, 10);
@@ -92,7 +97,7 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 4; i++)
 		offsets[i] = strtoul(argv[4 + i], NULL, 10);
 	page = (size_t)sysconf(_SC_PAGESIZE);
-	if (page != 4096 || n < 2 || n > 32767)
+	if (page != 4096 || n < 2 || n > 1048576)
 		return 2;
 	bytes = n * sizeof(uint32_t);
 	/* Start near a page boundary, exercising unaligned and multi-page ranges. */
@@ -123,11 +128,22 @@ int main(int argc, char **argv)
 		memcpy(expected + i * 4, &word, 4);
 	}
 	memcpy(data, expected, bytes);
-	btea_encrypt((uint32_t *)data, key, (short)n);
+	btea_encrypt((uint32_t *)data, key, n);
 	cipher = malloc(bytes);
 	if (!cipher)
 		fail("malloc");
 	memcpy(cipher, data, bytes);
+	/* Check the C decryptor too, independently of the assembly decryptor. */
+	btea_decrypt((uint32_t *)cipher, key, n);
+	if (memcmp(cipher, expected, bytes)) {
+		fprintf(stderr, "C round trip failed\n");
+		return 1;
+	}
+	btea_encrypt((uint32_t *)cipher, key, n);
+	if (memcmp(cipher, data, bytes)) {
+		fprintf(stderr, "C re-encryption failed\n");
+		return 1;
+	}
 	if (!memcmp(data, expected, bytes)) {
 		fprintf(stderr, "encryption did not change data\n");
 		return 1;
