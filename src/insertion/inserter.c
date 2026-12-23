@@ -7,6 +7,7 @@
 #include "stdint.h"
 #include "string.h"
 #include "errno.h"
+#include <sys/stat.h>
 #include <sys/syscall.h>
 
 #include "stub_insertion.h"
@@ -157,17 +158,34 @@ arr read_file(char *path)
 	out.len = 0;
 
 	if (!path) return out;
-	int fd = open(path, O_RDONLY);
+	/* A FIFO without a writer would block before we could check its type. */
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
 	if (fd < 0) return out;
+	struct stat info;
+	if (syscall(SYS_fstat, fd, &info) < 0)
+	{
+		int error = errno;
+		close(fd);
+		errno = error;
+		return out;
+	}
+	if (!S_ISREG(info.st_mode) || info.st_size < (off_t)sizeof(Elf64_Ehdr))
+	{
+		close(fd);
+		errno = S_ISREG(info.st_mode) ? ENOEXEC : EINVAL;
+		return out;
+	}
+	const size_t expected = (size_t)info.st_size;
 
 	ssize_t actual_read = 0;
 	size_t capacity = 0;
 	char buff[read_size];
+	int error = 0;
 	while ((actual_read = read(fd, buff, read_size)) != 0)
 	{
 		if (actual_read < 0 && errno == EINTR) continue;
-		if (actual_read < 0 || (size_t)actual_read > SIZE_MAX - out.len)
-		{ free(out.arr); out.arr = 0; out.len = 0; break; }
+		if (actual_read < 0) { error = errno; break; }
+		if ((size_t)actual_read > expected - out.len) { error = EIO; break; }
 		size_t old_len = out.len;
 		size_t needed = old_len + (size_t)actual_read;
 		if (needed > capacity)
@@ -175,15 +193,24 @@ arr read_file(char *path)
 			capacity = capacity && capacity <= SIZE_MAX / 2 ? capacity * 2 : needed;
 			if (capacity < needed) capacity = needed;
 			out.arr = ft_realloc(out.arr, old_len, capacity, 1);
-			if (!out.arr) { out.len = 0; break; }
+			if (!out.arr) { error = ENOMEM; break; }
 		}
 		out.len += (size_t)actual_read;
 		ft_memcpy((char *)out.arr + old_len, buff, (size_t)actual_read);
+		if (old_len < EI_NIDENT && out.len >= EI_NIDENT &&
+			(ft_memcmp(out.arr, ELFMAG, SELFMAG) ||
+			((unsigned char *)out.arr)[EI_CLASS] != ELFCLASS64))
+		{ error = ENOEXEC; break; }
 	}
 
 	/* On Linux a failed close must not be retried: the fd is already released. */
-	if (close(fd) < 0)
-	{ free(out.arr); out.arr = 0; out.len = 0; }
+	if (close(fd) < 0 && !error) error = errno;
+	if (error || out.len != expected)
+	{
+		free(out.arr);
+		out = (arr){0};
+		errno = error ? error : EIO;
+	}
 	return out;
 }
 
@@ -685,7 +712,13 @@ int main(int argc, char **argv)
 
 	arr elf = read_file(argv[1]);
 
-	if (!elf.arr || !elf.len) {fprintf(stderr, "Error while reading file.\n"); free(elf.arr); return 1;}
+	if (!elf.arr || !elf.len)
+	{
+		fprintf(stderr, "Cannot read \"%s\": %s\n", argv[1],
+			errno == ENOEXEC ? "Expected an ELF64 x86-64 executable" : strerror(errno));
+		free(elf.arr);
+		return 1;
+	}
 
 	if (!valid_elf64(elf, sizeof(stub_blob), 0))
 	{ fprintf(stderr, "Invalid or unsupported ELF64 x86-64 layout.\n"); free(elf.arr); return 1; }

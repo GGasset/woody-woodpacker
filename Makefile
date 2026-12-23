@@ -48,6 +48,10 @@ test-inserter: $(PACKER)
 test-errors: $(STUB_HEADER)
 	CC="$(CC)" python3 tests/test_inserter_errors.py
 
+.PHONY: test-invalid-inputs
+test-invalid-inputs: $(STUB_HEADER)
+	CC="$(CC)" python3 tests/test_inserter_errors.py --invalid-only
+
 test-libft:
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_libft.py
 

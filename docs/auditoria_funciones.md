@@ -13,6 +13,8 @@ el PDF; este proyecto no depende de interpretar esa errata ni llama a `fputs`.
 - Las copias, búsquedas, inicializaciones y comparaciones usan implementaciones
   propias en `src/libft/memory.c`: `ft_memcpy`, `ft_memset`, `ft_memchr`,
   `ft_memcmp` y `ft_strcmp`. El `ft_strlen` existente sigue siendo propio.
+- La comprobación de tipo y tamaño del archivo abierto usa `syscall(SYS_fstat, ...)`
+  en Linux x86-64. Se comprueba el descriptor antes de leer datos.
 - La eliminación de una salida incompleta usa `syscall(SYS_unlink, ...)`, sin
   añadir una llamada a la función libc `unlink`.
 - El ejemplo independiente de `btea.c` no forma parte del ejecutable:
