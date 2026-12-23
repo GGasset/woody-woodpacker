@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +13,41 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def run(args, **kwargs):
     return subprocess.run(args, check=True, capture_output=True, timeout=20, **kwargs)
+
+
+def invalid_inputs(program, root, env):
+    os.mkfifo(root / "pipe")
+    (root / "pipe-link").symlink_to("pipe")
+    (root / "empty").write_bytes(b"")
+    (root / "short").write_bytes(b"\x7fELF\x02")
+    (root / "text").write_bytes(b"invalid" * 2048)
+    (root / "elf32").write_bytes(b"\x7fELF\x01" + bytes(60))
+    (root / "malformed").write_bytes(b"\x7fELF\x02" + bytes(8192))
+
+    def reject(args, fault=None, at=1):
+        settings = env if not fault else {**env, "FAULT": fault, "FAIL_AT": str(at)}
+        result = subprocess.run([program, *args], cwd=root, env=settings,
+                                capture_output=True, timeout=3)
+        if (result.returncode != 1 or result.stdout or not result.stderr
+                or (root / "woody").exists() or b"Sanitizer" in result.stderr
+                or b"runtime error:" in result.stderr):
+            raise AssertionError(result)
+        if fault and (f"INJECTED: {fault}".encode() not in result.stderr
+                      or b"Cannot read" not in result.stderr):
+            raise AssertionError(result)
+        if args == ["elf32"] and b"ELF64" not in result.stderr:
+            raise AssertionError(result)
+
+    reject([])
+    reject(["x", "y", "z"])
+    for path in ("pipe", "pipe-link", "/dev/null", ".", "missing", "empty",
+                 "short", "text", "elf32", "malformed"):
+        reject([path])
+    for fault in ("input_open", "input_stat", "input_growth", "input_close"):
+        reject(["malformed"], fault)
+    for fault in ("input_eof", "input_read", "malloc"):
+        reject(["malformed"], fault, 2)
+    print("OK: invalid arguments, special files, malformed inputs and I/O failures")
 
 
 def main():
@@ -31,8 +67,6 @@ _start:
     .space 32768, 0x90
 ''')
         original = tmp / "sample"
-        run([*cc, "-nostdlib", "-no-pie", str(source), "-o", str(original)])
-        before = original.read_bytes()
         packer = tmp / "packer"
         wrappers = ("main", "malloc", "open", "read", "write", "close", "syscall")
         run([*cc, "-Wall", "-Wextra", "-Werror", *flags, "-fno-builtin", "-DBTEA_LIBRARY_ONLY",
@@ -40,6 +74,11 @@ _start:
              str(ROOT / "src/encryption/btea.c"), str(ROOT / "src/libft/memory.c"),
              str(ROOT / "tests/inserter_faults.c"),
              *(f"-Wl,--wrap={name}" for name in wrappers), "-o", str(packer)])
+        invalid_inputs(packer, tmp, base_env)
+        if sys.argv[1:] == ["--invalid-only"]:
+            return
+        run([*cc, "-nostdlib", "-no-pie", str(source), "-o", str(original)])
+        before = original.read_bytes()
 
         def pack(output, **env):
             result = subprocess.run([str(packer), str(original), str(output)], cwd=tmp,
@@ -57,7 +96,7 @@ _start:
             raise AssertionError(baseline)
         allocations = int(re.search(rb"ALLOCATIONS=(\d+)", baseline.stderr)[1])
         cases = [("malloc", i) for i in range(1, allocations + 1)]
-        cases += [(name, 1) for name in ("input_open", "input_read", "input_close",
+        cases += [(name, 1) for name in ("input_open", "input_stat", "input_read", "input_close",
                   "random_open", "random_read", "random_eof", "random_close",
                   "output_open", "output_write", "output_zero", "output_close", "output_close_eintr")]
         cases += [("input_read", 2), ("random_read", 2), ("random_eof", 2), ("output_write", 2)]

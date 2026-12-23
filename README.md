@@ -42,7 +42,13 @@ el `ET_DYN` mínimo, rechazo de `preinit` e IFUNC reales, tablas dinámicas mani
 relocaciones inseguras y protección de archivos existentes. No es un verificador
 exhaustivo del formato ELF ni demuestra compatibilidad con cualquier biblioteca.
 
-`make test-errors` inyecta fallos de apertura, lectura, escritura, cierre y cada
+`make test-invalid-inputs` comprueba argumentos, archivos inválidos, FIFO sin
+escritor, enlaces a FIFO, dispositivos y errores simulados de lectura sin
+generar ni ejecutar `woody`. Se exige un archivo regular y se rechaza una
+lectura cuya longitud difiera del tamaño inicial. Esto no detecta cambios de
+contenido que conserven el tamaño.
+
+`make test-errors` incluye esos casos e inyecta fallos de apertura, lectura, escritura, cierre y cada
 reserva de memoria del fixture en una compilación de pruebas del empaquetador.
 Comprueba limpieza de salidas parciales, errores de `/dev/urandom`, protección
 de archivos existentes y recuperación de `EINTR` y operaciones cortas. También

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -71,6 +72,7 @@ int __wrap_open(const char *path, int flags, ...)
 ssize_t __wrap_read(int fd, void *buffer, size_t size)
 {
 	int random = fd == random_fd;
+	if (fd == input_fd && inject("input_eof")) return 0;
 	if (inject(random ? "random_read" : "input_read")) return -1;
 	if (inject(random ? "random_eintr" : "input_eintr")) { errno = EINTR; return -1; }
 	if (random && inject("random_eof")) return 0;
@@ -110,10 +112,18 @@ int __wrap_close(int fd)
 
 long __wrap_syscall(long number, ...)
 {
-	/* The production packer currently uses syscall only for output cleanup. */
-	if (number != SYS_unlink) abort();
 	va_list args;
 	va_start(args, number);
+	if (number == SYS_fstat) {
+		int fd = va_arg(args, int);
+		struct stat *info = va_arg(args, struct stat *);
+		va_end(args);
+		if (inject("input_stat")) return -1;
+		long result = __real_syscall(number, fd, info);
+		if (!result && inject("input_growth")) info->st_size--;
+		return result;
+	}
+	if (number != SYS_unlink) abort();
 	const char *path = va_arg(args, const char *);
 	va_end(args);
 	if (fault && !strcmp(fault, "cleanup_denied")) { errno = EACCES; return -1; }
