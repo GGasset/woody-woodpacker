@@ -2,6 +2,8 @@
 
 *Guía de estudio para woody_woodpacker (42) — elegir y justificar el algoritmo*
 
+> Esta guía compara alternativas. `main` usa [Corrected Block TEA (XXTEA)](../defensa_btea.md).
+
 ## 1. Lo que exige el enunciado (y lo que no)
 
 El sujeto dice literalmente: *"La complejidad de vuestro algoritmo será una parte muy importante de la evaluación... un ROT fácil no se considera un algoritmo avanzado"*. No pide un algoritmo estándar certificado, pide que **sepáis defenderlo**: por qué es más fuerte que un XOR trivial, qué garantías da y cuáles no. No hace falta implementar AES completo — de hecho, para un binario que se reejecuta y se autodescifra, un cifrado de bloque completo con modos de operación complejos añade complejidad de implementación sin aportar mucho valor real aquí.

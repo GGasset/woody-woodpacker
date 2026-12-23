@@ -1,16 +1,32 @@
 # Revisión del mandatory — subject 2.1
 
-Referencia: `docs/en.subject.pdf`, capítulos III–V. Esta revisión acompaña la
-integración dinámica/PIE de la PR #12; **no certifica el mandatory completo**.
+Referencia: [subject 2.1](en.subject.pdf), capítulos III–V y VII.
+Esta revisión describe `main` en `91a90dc` (PR #12 y #13).
+**La aceptación del mandatory sigue abierta en la [issue #5](https://github.com/GGasset/woody-woodpacker/issues/5).**
+
+## Alcance de la revisión
+
+La [hoja de 2021](https://github.com/mharriso/school21-checklists/blob/master/ng_infosec_woody-woodpacker.pdf)
+y la [copia de EvalHub](https://www.42evalhub.com/spec/woody-woodpacker)
+sirven de orientación. No se ha confirmado a qué versión del subject corresponde
+cada una. Ambas coinciden con la página 6 en `....WOODY....` seguido de salto
+de línea. La página 7 y el `resources/woody` local tienen cinco puntos finales.
+`resources/sample` es ELF32, mientras que `resources/woody` es ELF64.
+Estos ejemplos se distribuyen por separado y quedan fuera de Git.
+
+La rama `test/5-mandatory-acceptance` contiene pruebas y cambios de compatibilidad
+que no están en esta versión. Los resultados históricos de esa rama no miden
+`main`. En particular, los 112 casos admitidos, 32 rechazos y 16 discrepancias
+de ejecución de la matriz experimental no son resultados de esta revisión.
 
 ## Requisitos y evidencia actual
 
 | Requisito del subject | Evidencia | Estado |
 | --- | --- | --- |
 | Programa en C y Makefile con reglas habituales | `Makefile` construye `woody_woodpacker`; descifrado en ASM; reglas `all`, `clean`, `fclean`, `re` y `test` | Implementado; `re` secuencial para evitar carreras con `make -j` |
-| Entrada ELF64 y rechazo de arquitectura no soportada | Validaciones de clase, endianness y máquina; pruebas de ELF32, tipo y rangos inválidos | Cubierto en los casos probados, no verificación ELF exhaustiva |
+| Entrada ELF64 y rechazo de arquitectura no soportada | Archivo regular, tamaño, clase, endianness y máquina; `test-invalid-inputs` cubre 19 casos negativos | Cobertura parcial; se mantienen las restricciones de formato indicadas abajo |
 | Salida predeterminada `woody` | Prueba del nombre predeterminado y una ruta opcional | Implementado |
-| Cifrado con algoritmo justificable | BTEA en C y descifrado equivalente en ASM; pruebas de contenido completo | Implementado; preparar justificación del algoritmo, sin afirmar seguridad criptográfica moderna |
+| Cifrado con algoritmo justificable | BTEA en C y descifrado en ASM; pruebas de recuperación del bloque | [Elección y límites documentados](defensa_btea.md); la explicación oral se evalúa en la defensa |
 | Clave aleatoria mostrada por stdout | Lectura completa de 16 bytes de `/dev/urandom`, formato hexadecimal y empaquetados distintos; fallos de apertura/lectura/EOF/cierre y stdout probados | Cubierto en los casos probados |
 | Mensaje exacto `....WOODY....` y salto al programa | Pruebas estáticas, dinámicas no PIE y PIE; deltas de ambos signos | Cubierto en los casos probados |
 | Ejecución sin alteraciones ni crashes | Argumentos, entorno, pila/registros, TLS, lazy/now, init/fini, `atexit`, callbacks de biblioteca y retorno | Parcial: hay límites de compatibilidad y las dependencias no se analizan |
@@ -30,7 +46,8 @@ completo el mandatory** mientras se rechazan ejecutables normales por estas caus
    El descifrado completo C/ASM se comprueba hasta 1048576 palabras (4 MiB).
 2. **Selección por secciones.** Se exige `.text`, entry dentro de ella y tablas
    de secciones verificables. No se soportan binarios sin esas tablas.
-3. **Carga dinámica acotada.** Se exige `PT_PHDR` existente. No se soportan REL,
+3. **Carga dinámica acotada.** En ejecutables con intérprete se exige un único
+   `PT_PHDR` original coherente. No se soportan REL,
    RELR, PIE estático con `PT_DYNAMIC`, `preinit`, IFUNC propio ni `IRELATIVE`.
    Se rechazan etiquetas/flags desconocidos y cargas que compartan páginas.
 4. **Código previo al entry.** No se analizan intérprete, bibliotecas ni
@@ -49,12 +66,20 @@ completo el mandatory** mientras se rechazan ejecutables normales por estas caus
 6. **Entorno y permisos.** Linux x86-64, páginas de 4096 bytes y permiso para
    `mprotect` temporal RWX; el stub restaura RX. No se soportan permisos arbitrarios.
 
-## Revisión de esta entrega
+## Pendientes para el relevo
+
+La tabla describe qué cubre cada prueba. Para distinguir lo verificado de lo
+que sigue pendiente, consulta el [registro de relevo](estado_relevo.md).
+La issue #5 recoge el seguimiento de la entrega.
+
+## Comprobaciones de la implementación
 
 - Comprobados límites y desbordamientos antes de seguir offsets utilizados por
   el empaquetador; índices de símbolos y destinos completos de relocación acotados.
-- Las pruebas negativas verifican retorno de error, ausencia de salida y entrada
-  intacta. El helper rechaza además terminaciones por señal y diagnósticos UBSan.
+- `test-invalid-inputs` exige código 1, stdout vacío, diagnóstico en stderr
+  y ausencia de `woody`. El auxiliar `reject` de `test_inserter.py` comprueba
+  además la integridad del original, pero admite cualquier código positivo
+  y no exige un diagnóstico explícito.
 - Esto no valida exhaustivamente el contenido interno de hashes, versiones y
   todas las estructuras consumidas por el cargador; no equivale a certificar que
   cualquier ELF aceptado, especialmente uno manipulado, vaya a ejecutarse bien.

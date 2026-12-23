@@ -1,5 +1,8 @@
 # woody-woodpacker
-Create a simple virus that infects and encrypts ELF64 binaries using C
+Proyecto de 42 en C y ensamblador para Linux x86-64. El empaquetador lee un
+ejecutable ELF64 y crea un archivo independiente. El original se conserva.
+
+Para retomar el trabajo en pareja, empieza por el [relevo y guion de defensa](docs/estado_relevo.md).
 
 El [contrato de integración](docs/contrato_integracion.md) recoge las
 decisiones, la implementación y las restricciones para conectar cifrado, stub
@@ -8,19 +11,22 @@ no implica que el mandatory completo esté terminado.
 
 La [revisión frente al mandatory](docs/revision_mandatory.md) recoge la evidencia
 actual, las restricciones y los pendientes antes de dar la entrega por completa.
+Las [notas sobre BTEA](docs/defensa_btea.md) explican la elección del algoritmo
+y los límites de seguridad del ejercicio.
 
-## Primera integración del empaquetador
+## Alcance de `main`
 
 `make` compila `woody_woodpacker`. La integración acepta ELF64 x86-64
 `ET_EXEC` estáticos y ejecutables dinámicos no PIE y PIE (`ET_DYN`),
 con una sección `.text` verificable, y crea
 `woody` por defecto; también admite una ruta de salida como segundo argumento.
-Genera y muestra una clave BTEA, cifra `.text` e inserta el stub real, que
+Genera y muestra una clave BTEA, cifra el prefijo de `.text` múltiplo de cuatro
+(quedan intactos de 0 a 3 bytes finales) e inserta el stub, que
 descifra y salta al entry original. Para los dinámicos valida la tabla dinámica,
 los símbolos y las relocaciones RELA admitidas antes de cifrar. Rechaza
 `preinit`, IFUNC definidos en el ejecutable, `IRELATIVE`, `TEXTREL`, REL/RELR,
 destinos de relocación no escribibles y metadatos o funciones dinámicas no
-admitidos. Se requiere un `PT_PHDR` existente para reubicar la tabla de segmentos.
+admitidos. Para los ejecutables con intérprete se exige un `PT_PHDR` existente.
 También conserva el caso mínimo `ET_DYN` sin intérprete ni tabla dinámica.
 No se garantiza compatibilidad con cualquier ELF: `.text` debe tener al menos 8
 bytes cifrables, estar respaldada por secciones y ocupar páginas RX sin
@@ -133,9 +139,8 @@ pueden restaurarse íntegramente a RX, además de verificar rangos, direcciones 
 solapamientos; de lo contrario debe rechazar el ELF. La primera integración
 implementa comprobaciones conservadoras, pero aún no demuestra todos los casos.
 
-## Knowledge required
-### ELF64 binaries structure
+## Material de estudio
 
-### Encryption algorithms
-
-### Execute arbitrary assembly instructions stored as plain text during runtime
+Las guías en [español](docs/en_ES/) e [inglés](docs/en_EN/) exploran distintas
+alternativas. Para conocer las decisiones de esta versión, consulta el contrato
+de integración y la revisión del mandatory enlazados al principio.
