@@ -2,6 +2,8 @@
 
 *Study guide for woody_woodpacker (42) — choosing and justifying the algorithm*
 
+> This guide discusses alternatives. `main` uses [Corrected Block TEA (XXTEA)](../defensa_btea.md) (notes in Spanish).
+
 ## 1. What the subject actually requires (and what it doesn't)
 
 The subject says, literally: *"The complexity of your algorithm will nonetheless be a very important part of the grading... An easy ROT isn't considered an advanced algorithm."* It doesn't require a certified standard algorithm, it requires that **you can defend it**: why it's stronger than a trivial XOR, what guarantees it gives and which it doesn't. You don't need to implement full AES — in fact, for a self-decrypting binary that runs once, a complete block cipher with complex modes of operation adds implementation complexity without adding much real value here.

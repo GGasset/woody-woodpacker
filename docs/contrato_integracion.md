@@ -1,11 +1,14 @@
 # Contrato de integración: cifrado, stub e inserter
 
-Este documento fija una primera versión del contrato de la issue #4. Es una
-base de trabajo para #2 y #6; la sección de estado refleja la implementación
-actual, pero no garantiza compatibilidad con cualquier ELF. Las
-decisiones pueden revisarse si la integración demuestra que son insuficientes.
+Este documento describe la integración de `main` tras las PR #12 y #13.
+El estado de aceptación se recoge en la [revisión del mandatory](revision_mandatory.md).
 
-## Estado y contrato de la primera integración
+## Estado y contrato de la integración
+
+La entrada debe ser un archivo regular. Se comprueba el descriptor abierto
+antes de leer y se rechazan lecturas de longitud distinta del tamaño inicial.
+Una FIFO sin escritor se rechaza sin esperar. La comprobación de longitud
+no detecta sustituciones de contenido del mismo tamaño.
 
 El inserter conserva el enfoque de añadir al final del archivo una tabla de
 program headers y un segmento `PT_LOAD` RX con la tabla y el stub. Alinea ambos
@@ -116,8 +119,9 @@ stub, sobre palabras `uint32_t` little-endian. La clave contiene 16 bytes,
 interpretados como cuatro palabras little-endian en el mismo orden por ambos
 lados. Se genera una clave nueva con una fuente aleatoria del sistema; si no se
 obtienen los 16 bytes, se aborta. El empaquetador la muestra según el subject.
-La función actual `fill_randomly` todavía no comunica errores ni lecturas
-incompletas: no basta con llamarla para cumplir este requisito.
+La ruta de producción utiliza `random_key` en `src/insertion/inserter.c`.
+Reintenta `EINTR`, acumula lecturas cortas y comprueba el cierre. El auxiliar
+`fill_randomly` de `src/encryption/random.c` queda fuera de esta compilación.
 
 `btea_encrypt` y `btea_decrypt` reciben `size_t n` en **palabras**, no bytes,
 y usan índices `size_t`. Para `n < 2` no acceden al bloque ni a la clave; el
@@ -152,7 +156,7 @@ se extrae `.text`, restando el símbolo `_start`, como hacen las pruebas
 aisladas. Debe fallar si falta algún símbolo, hay relocaciones incompatibles
 con el blob, un campo se sale del blob o los campos se solapan. Los metadatos y
 el blob deben regenerarse juntos al cambiar el stub; no se reutilizan offsets
-de otra compilación. El mecanismo concreto de generación corresponde a #6.
+de otra compilación. La generación se realiza en `src/stub/generate_header.py`.
 
 ## Páginas, permisos y errores
 
@@ -182,11 +186,11 @@ de forma aislada; aún no garantizan la seguridad del flujo integrado.
   recibidos, restaura permisos y salta al entry original, preservando el estado
   de entrada documentado en el README. Recibe parámetros ya validados y comprueba
   en ejecución las longitudes, el rango redondeado y los errores de `mprotect`.
-- **Pruebas:** las pruebas aisladas existentes cubren el algoritmo, los deltas
-  de ambos signos y el estado de entrada, pero no la carga ELF. #6 debe probar
-  ejecutables PIE y no PIE, dinámicos, argumentos, entorno, salidas y código de
-  retorno, además de entradas rechazadas y casos que afecten páginas. #5
-  verifica finalmente los requisitos del subject de extremo a extremo.
+- **Pruebas:** las pruebas aisladas cubren el algoritmo, los deltas de ambos
+  signos y el estado de entrada. `test-inserter` cubre la integración con
+  ejecutables PIE y no PIE, argumentos, entorno, salidas y código de retorno.
+  `test-invalid-inputs` permite revisar los rechazos sin ejecutar un `woody`.
+  La aceptación de extremo a extremo sigue abierta en la issue #5.
 
 Las restricciones de selección, permisos y límites son deliberadamente
 conservadoras. Si dejan fuera un caso requerido por el subject, habrá que
